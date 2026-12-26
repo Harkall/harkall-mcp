@@ -1,0 +1,398 @@
+import { z } from "zod";
+export const platform = z.enum(["google", "meta", "reddit", "tiktok"]);
+export type Platform = z.infer<typeof platform>;
+export const id = z.string().regex(/^\d{1,30}$/);
+export type Row = Record<string, any>;
+export const date = z.string().date();
+export const range = { start: date, end: date };
+export type Dates = { start: string; end: string };
+export function checkDates(d: Dates) {
+  const days = (Date.parse(d.end) - Date.parse(d.start)) / 86400000;
+  if (days < 0 || days >= 30) throw Error("Use 1–30 inclusive days");
+}
+export function required(key: string) {
+  const v = process.env[key];
+  if (!v) throw Error("Missing " + key);
+  return v;
+}
+export function account(p: Platform) {
+  const v = required(p.toUpperCase() + "_ACCOUNT");
+  return p === "reddit"
+    ? z
+        .string()
+        .regex(/^[a-zA-Z0-9_-]+$/)
+        .parse(v)
+    : id.parse(v);
+}
+export function currency(p: Platform) {
+  return z
+    .string()
+    .regex(/^[A-Z]{3}$/)
+    .parse(required(p.toUpperCase() + "_CURRENCY"));
+}
+export function root(p: Platform) {
+  switch (p) {
+    case "google":
+      return (
+        "https://googleads.googleapis.com/" +
+        z
+          .string()
+          .regex(/^v\d+$/)
+          .parse(process.env.GOOGLE_VERSION || "v24") +
+        "/customers/" +
+        account(p)
+      );
+    case "meta":
+      return (
+        "https://graph.facebook.com/" +
+        z
+          .string()
+          .regex(/^v\d+\.0$/)
+          .parse(process.env.META_VERSION || "v25.0")
+      );
+    case "reddit":
+      return "https://ads-api.reddit.com/api/v3";
+    case "tiktok":
+      return "https://business-api.tiktok.com/open_api/v1.3";
+  }
+}
+export type RequestPlan = {
+  path: string;
+  method?: "POST" | "PATCH";
+  body?: Row;
+  query?: Row;
+  form?: FormData;
+};
+async function token(p: Platform) {
+  const prefix = p.toUpperCase();
+  if (
+    (p !== "google" && p !== "reddit") ||
+    !process.env[prefix + "_REFRESH_TOKEN"]
+  )
+    return required(prefix + "_TOKEN");
+  const client = required(prefix + "_CLIENT_ID"),
+    secret = required(prefix + "_CLIENT_SECRET");
+  const headers: Record<string, string> = {};
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: required(prefix + "_REFRESH_TOKEN"),
+  });
+  if (p === "google") {
+    body.set("client_id", client);
+    body.set("client_secret", secret);
+  } else {
+    headers.Authorization =
+      "Basic " + Buffer.from(client + ":" + secret).toString("base64");
+    headers["User-Agent"] = required("REDDIT_USER_AGENT");
+  }
+  const r = await fetch(
+    p === "google"
+      ? "https://oauth2.googleapis.com/token"
+      : "https://www.reddit.com/api/v1/access_token",
+    {
+      method: "POST",
+      headers,
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    },
+  );
+  const data = (await r.json()) as Row;
+  if (!r.ok || !data.access_token) throw Error(p + " OAuth refresh failed");
+  return data.access_token as string;
+}
+export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
+  const auth = await token(p);
+  const headers: Record<string, string> =
+    p === "tiktok"
+      ? { "Access-Token": auth }
+      : { Authorization: "Bearer " + auth };
+  if (p === "google") {
+    headers["developer-token"] = required("GOOGLE_DEVELOPER_TOKEN");
+    if (process.env.GOOGLE_MANAGER)
+      headers["login-customer-id"] = id.parse(process.env.GOOGLE_MANAGER);
+  }
+  if (p === "reddit") headers["User-Agent"] = required("REDDIT_USER_AGENT");
+  if (plan.body) headers["Content-Type"] = "application/json";
+  const url = new URL(root(p) + plan.path);
+  for (const [key, value] of Object.entries(plan.query || {}))
+    if (value !== undefined)
+      url.searchParams.set(
+        key,
+        typeof value === "string" ? value : JSON.stringify(value),
+      );
+  const res = await fetch(url, {
+    method: plan.method || "GET",
+    headers,
+    body: plan.form ?? (plan.body ? JSON.stringify(plan.body) : undefined),
+    redirect: "error",
+    signal: AbortSignal.timeout(45000),
+  });
+  const obj = (await res.json().catch(() => null)) as Row | null;
+  if (
+    !res.ok ||
+    !obj ||
+    obj.error ||
+    obj.partialFailureError ||
+    (p === "tiktok" && obj.code !== 0)
+  ) {
+    const code = obj?.error?.code ?? obj?.code ?? "unknown";
+    throw Error(
+      p +
+        " HTTP " +
+        res.status +
+        " API " +
+        String(code).slice(0, 15) +
+        " " +
+        String(obj?.error?.status ?? "") +
+        " Check permissions, API version and request fields. Verify state before retrying writes.",
+    );
+  }
+  return obj;
+}
+export const gsearch = (query: string, pageToken?: string): RequestPlan => ({
+  path: "/googleAds:search",
+  method: "POST",
+  body: { query, pageToken },
+});
+export function readPlan(
+  p: Platform,
+  kind: "campaigns" | "groups" | "report",
+  cursor?: string,
+  d?: Dates,
+): RequestPlan {
+  const a = account(p),
+    groups = kind === "groups",
+    report = kind === "report";
+  if (report && !d) throw Error("Dates required");
+  if (d) checkDates(d);
+  switch (p) {
+    case "google":
+      return gsearch(
+        report
+          ? "SELECT campaign.id, customer.currency_code, metrics.impressions, metrics.clicks, metrics.cost_micros FROM campaign WHERE segments.date BETWEEN '" +
+              d!.start +
+              "' AND '" +
+              d!.end +
+              "'"
+          : groups
+            ? "SELECT campaign.id, ad_group.id, ad_group.status, ad_group.name FROM ad_group WHERE ad_group.status != 'REMOVED'"
+            : "SELECT campaign.id, campaign.name, campaign.status, campaign.serving_status, campaign.campaign_budget, campaign_budget.amount_micros, campaign_budget.explicitly_shared, campaign_budget.reference_count, customer.currency_code FROM campaign WHERE campaign.status != 'REMOVED'",
+        cursor,
+      );
+    case "meta":
+      return {
+        path:
+          "/act_" +
+          a +
+          "/" +
+          (report ? "insights" : groups ? "adsets" : "campaigns"),
+        query: {
+          limit: 100,
+          after: cursor,
+          ...(report
+            ? {
+                level: "campaign",
+                time_range: { since: d!.start, until: d!.end },
+                fields: "campaign_id,account_currency,spend,clicks,impressions",
+              }
+            : {
+                fields:
+                  "id,name,status,effective_status," +
+                  (groups ? "campaign_id" : "daily_budget,lifetime_budget"),
+              }),
+        },
+      };
+    case "tiktok":
+      return {
+        path: report
+          ? "/report/integrated/get/"
+          : groups
+            ? "/adgroup/get/"
+            : "/campaign/get/",
+        query: {
+          advertiser_id: a,
+          page: Number(cursor || 1),
+          page_size: 100,
+          ...(report
+            ? {
+                report_type: "BASIC",
+                data_level: "AUCTION_CAMPAIGN",
+                dimensions: ["campaign_id"],
+                metrics: ["spend", "clicks", "impressions"],
+                start_date: d!.start,
+                end_date: d!.end,
+              }
+            : {}),
+        },
+      };
+    case "reddit":
+      return {
+        path:
+          "/ad_accounts/" +
+          a +
+          "/" +
+          (report ? "reports" : groups ? "ad_groups" : "campaigns"),
+        query: { page_size: 100, after: cursor },
+        ...(report
+          ? {
+              method: "POST",
+              body: {
+                data: {
+                  starts_at: d!.start + "T00:00:00Z",
+                  ends_at:
+                    new Date(Date.parse(d!.end) + 86400000)
+                      .toISOString()
+                      .split(".")[0] + "Z",
+                  breakdowns: ["CAMPAIGN_ID"],
+                  fields: ["IMPRESSIONS", "CLICKS", "SPEND"],
+                },
+              },
+            }
+          : {}),
+      };
+  }
+}
+export async function rows(
+  p: Platform,
+  kind: "campaigns" | "groups" | "report",
+  d?: Dates,
+) {
+  const all: Row[] = [];
+  let cursor: string | undefined, redditQuery: Row | undefined;
+  for (let i = 0; i < 100; i++) {
+    const plan = readPlan(p, kind, cursor, d);
+    if (redditQuery) plan.query = redditQuery;
+    const r = await request(p, plan);
+    const list =
+      p === "google"
+        ? (r.results ?? [])
+        : p === "tiktok"
+          ? r.data?.list
+          : p === "reddit" && kind === "report"
+            ? r.data?.metrics
+            : r.data;
+    if (!Array.isArray(list)) throw Error(p + " unexpected response");
+    all.push(...list);
+    if (p === "reddit") {
+      if (!r.pagination?.next_url) return all;
+      const next = new URL(r.pagination.next_url, root(p));
+      if (next.origin + next.pathname !== root(p) + plan.path)
+        throw Error("Invalid pagination URL");
+      redditQuery = Object.fromEntries(next.searchParams);
+      continue;
+    }
+    cursor =
+      p === "google"
+        ? r.nextPageToken
+        : p === "meta"
+          ? r.paging?.next
+            ? r.paging?.cursors?.after
+            : undefined
+          : r.data.page_info?.total_page > i + 1
+            ? String(i + 2)
+            : undefined;
+    if (!cursor) return all;
+  }
+  throw Error("Exceeded 100 pages. Refusing partial totals");
+}
+export function normalize(p: Platform, r: Row) {
+  const m = r.metrics ?? r;
+  const amount =
+    Number(p === "google" ? m.costMicros : m.spend) /
+    (p === "google" || p === "reddit" ? 1e6 : 1);
+  const clicks = Number(m.clicks),
+    impressions = Number(m.impressions);
+  if (![amount, clicks, impressions].every(Number.isFinite))
+    throw Error("Unexpected metric format");
+  const unit = currency(p);
+  if ((r.customer?.currencyCode ?? r.account_currency ?? unit) !== unit)
+    throw Error("Currency mismatch");
+  return {
+    id: r.campaign?.id ?? r.dimensions?.campaign_id ?? r.campaign_id,
+    currency: unit,
+    spend: amount,
+    clicks,
+    impressions,
+  };
+}
+export async function report(p: Platform, d: Dates) {
+  const campaigns = (await rows(p, "report", d)).map((r) => normalize(p, r));
+  const total = campaigns.reduce(
+    (s, r) => ({
+      spend: s.spend + r.spend,
+      clicks: s.clicks + r.clicks,
+      impressions: s.impressions + r.impressions,
+    }),
+    { spend: 0, clicks: 0, impressions: 0 },
+  );
+  return {
+    platform: p,
+    currency: currency(p),
+    ...d,
+    ...total,
+    cpc: total.clicks ? total.spend / total.clicks : null,
+    ctrPercent: total.impressions
+      ? (100 * total.clicks) / total.impressions
+      : null,
+    campaigns,
+  };
+}
+export async function campaigns(p: Platform) {
+  return (await rows(p, "campaigns")).map((r) => ({
+    id: r.campaign?.id ?? r.campaign_id ?? r.id,
+    name: r.campaign?.name ?? r.campaign_name ?? r.name,
+    status:
+      r.campaign?.status ??
+      r.operation_status ??
+      r.configured_status ??
+      r.status,
+    delivery:
+      r.campaign?.servingStatus ?? r.secondary_status ?? r.effective_status,
+    detail: r.delivery_status,
+    budget:
+      r.campaignBudget ??
+      (p === "reddit"
+        ? { goal: r.goal_type, micros: r.goal_value }
+        : p === "meta"
+          ? { dailyMinor: r.daily_budget, lifetimeMinor: r.lifetime_budget }
+          : { mode: r.budget_mode, amount: r.budget }),
+    resource: r.campaign?.campaignBudget,
+    currency: r.customer?.currencyCode,
+  }));
+}
+export async function find(p: Platform, key: string) {
+  const c = (await campaigns(p)).find((x) => x.id === key);
+  if (!c) throw Error("Campaign missing from configured account");
+  return c;
+}
+export async function diagnose(p: Platform, key: string) {
+  const campaign = await find(p, key);
+  const groups = (await rows(p, "groups"))
+    .filter((r) => (r.campaign?.id ?? r.campaign_id) === key)
+    .map((r) => ({
+      id: r.adGroup?.id ?? r.adgroup_id ?? r.id,
+      status:
+        r.adGroup?.status ??
+        r.operation_status ??
+        r.configured_status ??
+        r.status,
+      delivery: r.secondary_status ?? r.effective_status ?? r.delivery_status,
+    }));
+  const active = (x: string) => ["ACTIVE", "ENABLE", "ENABLED"].includes(x);
+  const findings = [];
+  if (!active(campaign.status)) findings.push("Campaign is not enabled");
+  if (!groups.length)
+    findings.push(
+      "No standard ad groups returned. Check campaign type and setup.",
+    );
+  else if (groups.every((g) => g.status && !active(g.status)))
+    findings.push("No enabled ad groups");
+  return {
+    campaign,
+    groups,
+    findings,
+    scope:
+      "Campaign and group status only. Check ad review, payment, schedule and audience in Ads Manager.",
+  };
+}
