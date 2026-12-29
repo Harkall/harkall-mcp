@@ -47,7 +47,9 @@ export function page(
     "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
   );
   h.set("X-Frame-Options", "DENY");
-  h.set("Referrer-Policy", "no-referrer");
+  // same-origin, not no-referrer: with no-referrer Chrome sends "Origin: null"
+  // on form posts, which fails sameOrigin. Other sites still get nothing.
+  h.set("Referrer-Policy", "same-origin");
   h.set("Cache-Control", "no-store");
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;color:#1a1a1a}h1{font-size:1.4rem}h2{font-size:1.05rem;margin:0}input,button,select{font:inherit;padding:.55rem;box-sizing:border-box;margin:.3rem 0}input[type=password],input[type=number]{width:100%}button{background:#1a1a1a;color:#fff;border:0;border-radius:6px;cursor:pointer;padding:.55rem 1rem}button.quiet{background:#eee;color:#1a1a1a}.card{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:.8rem 0}.row{display:flex;justify-content:space-between;align-items:center;gap:1rem}.muted{color:#666;font-size:.9rem}.error{color:#b00020}code{background:#f3f3f3;padding:.1rem .3rem;border-radius:4px}form.inline{display:inline}</style></head><body>${body}</body></html>`,
@@ -112,8 +114,11 @@ const safeNext = (next: string | null) =>
     ? next
     : "/connections";
 // Rejects form posts from other sites.
-const sameOrigin = (request: Request, env: Env) =>
-  request.headers.get("Origin") === new URL(base(env)).origin;
+const sameOrigin = (request: Request, env: Env) => {
+  const origin = request.headers.get("Origin");
+  if (origin && origin !== "null") return origin === new URL(base(env)).origin;
+  return request.headers.get("Sec-Fetch-Site") === "same-origin";
+};
 
 // ---------------------------------------------------------------- sign-in
 
