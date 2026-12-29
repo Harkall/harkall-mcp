@@ -35,7 +35,7 @@ Requires Node.js 24, npm and a Cloudflare account with a domain. Each person who
 
 | Platform | App to create | Notes |
 |---|---|---|
-| Google Ads | OAuth client in Google Cloud, plus a Google Ads API developer token | Basic access is enough to start. Accounts under a manager account appear as "via" that manager. |
+| Google Ads | OAuth client in a Google Cloud project with the Google Ads API enabled and Explorer access or higher (Google retired developer tokens in 2026) | Explorer access is enough to start. Accounts under a manager account appear as "via" that manager. |
 | Meta | Meta app with Facebook Login and the Marketing API | Other people can only connect after Meta's App Review for `ads_management`. Meta tokens last about 60 days; the Connections page asks to reconnect when one expires. |
 | TikTok | TikTok for Business developer app | Needs TikTok's approval before others can connect. |
 | Reddit | Reddit app ("web app") with Ads API access | Needs Reddit's approval for Ads API access. |
@@ -92,7 +92,7 @@ Start with read-only access where available. Fill only the providers you need. N
 
 | Provider | Settings and access |
 |---|---|
-| [Google Ads](https://developers.google.com/google-ads/api/docs/get-started/introduction) | Numeric customer ID without dashes, developer token, OAuth access token with adwords permission. Set GOOGLE_MANAGER to the login customer ID if needed. For automatic refresh set CLIENT_ID, CLIENT_SECRET and REFRESH_TOKEN with GOOGLE_ prefixes. |
+| [Google Ads](https://developers.google.com/google-ads/api/docs/get-started/introduction) | Numeric customer ID without dashes, OAuth access token with adwords permission. Set GOOGLE_MANAGER to the login customer ID if needed. For automatic refresh set CLIENT_ID, CLIENT_SECRET and REFRESH_TOKEN with GOOGLE_ prefixes. |
 | [Meta](https://developers.facebook.com/docs/marketing-api/) | Numeric ad account ID without act_, token with access to the account and ads_read for reports or ads_management for changes. Facebook and Instagram share the account. |
 | [TikTok](https://business-api.tiktok.com/portal/docs) | Advertiser ID and approved Business API access token with appropriate reporting and management permissions. |
 | [Reddit](https://ads-api.reddit.com/docs/v3/) | Ad account ID including any prefix, descriptive user agent and OAuth ads token. For refresh, supply REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET and REDDIT_REFRESH_TOKEN. REDDIT_PROFILE is needed for Reddit Max media only. |

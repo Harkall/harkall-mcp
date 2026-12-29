@@ -18,10 +18,11 @@
     "IDENTITY_URL": "https://harkall.com/mcp/login",
     "IDENTITY_STATUS_URL": "https://harkall.com/api/mcp/status",
     // Public ad platform settings (harkall.com). The secrets go in with
-    // `wrangler secret put`: GOOGLE_CLIENT_SECRET, GOOGLE_DEVELOPER_TOKEN,
-    // META_APP_ID, META_APP_SECRET, TIKTOK_APP_ID, TIKTOK_APP_SECRET,
+    // `wrangler secret put`: GOOGLE_CLIENT_SECRET,
+    // META_APP_SECRET, TIKTOK_APP_ID, TIKTOK_APP_SECRET,
     // REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET. Self-hosting? Use your own.
     "GOOGLE_CLIENT_ID": "301220821898-l3ck4elnlui1c9h8vkqikg2jfm1t0o8n.apps.googleusercontent.com",
+    "META_APP_ID": "5729353673956453",
     "REDDIT_USER_AGENT": "web:com.harkall.mcp:1.0 (+https://harkall.com)"
   },
   "durable_objects": {

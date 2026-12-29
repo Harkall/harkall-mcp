@@ -104,11 +104,7 @@ const tiktokApi = "https://business-api.tiktok.com/open_api/v1.3";
 export const providers: Record<Platform, Provider> = {
   google: {
     label: "Google Ads",
-    needs: [
-      "GOOGLE_CLIENT_ID",
-      "GOOGLE_CLIENT_SECRET",
-      "GOOGLE_DEVELOPER_TOKEN",
-    ],
+    needs: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
     authorizeUrl: (ops, redirect, state) =>
       "https://accounts.google.com/o/oauth2/v2/auth?" +
       new URLSearchParams({
@@ -139,7 +135,9 @@ export const providers: Record<Platform, Provider> = {
       const access = await googleAccess(ops, secret.refresh);
       const headers = (manager?: string): Record<string, string> => ({
         Authorization: "Bearer " + access,
-        "developer-token": need(ops, "GOOGLE_DEVELOPER_TOKEN"),
+        ...(ops.GOOGLE_DEVELOPER_TOKEN
+          ? { "developer-token": ops.GOOGLE_DEVELOPER_TOKEN }
+          : {}),
         "Content-Type": "application/json",
         ...(manager ? { "login-customer-id": manager } : {}),
       });

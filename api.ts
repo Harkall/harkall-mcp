@@ -106,7 +106,10 @@ export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
       ? { "Access-Token": auth }
       : { Authorization: "Bearer " + auth };
   if (p === "google") {
-    headers["developer-token"] = required("GOOGLE_DEVELOPER_TOKEN");
+    // Google retired developer tokens in 2026: access now comes from the
+    // OAuth client's Cloud project. Send one only if an old setup has it.
+    const token = setting("GOOGLE_DEVELOPER_TOKEN");
+    if (token) headers["developer-token"] = token;
     const manager = setting("GOOGLE_MANAGER");
     if (manager) headers["login-customer-id"] = id.parse(manager);
   }
