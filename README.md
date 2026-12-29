@@ -97,7 +97,7 @@ Start with read-only access where available. Fill only the providers you need. N
 | [TikTok](https://business-api.tiktok.com/portal/docs) | Advertiser ID and approved Business API access token with appropriate reporting and management permissions. |
 | [Reddit](https://ads-api.reddit.com/docs/v3/) | Ad account ID including any prefix, descriptive user agent and OAuth ads token. For refresh, supply REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET and REDDIT_REFRESH_TOKEN. REDDIT_PROFILE is needed for Reddit Max media only. |
 
-Use the provider's developer console and OAuth flow to obtain credentials. No OAuth onboarding UI is included. Meta and TikTok token rotation is manual. Per-provider approvals, format restrictions, minimum budgets and API quotas apply.
+Use the provider's developer console and OAuth flow to obtain credentials. For Reddit, `node reddit-auth.ts` (add `--edit` to allow changes) signs you in and writes the refresh token, account and currency to .env; register `http://localhost:8765/callback` as the app's redirect URI. Other providers have no sign-in helper locally. Meta and TikTok token rotation is manual. Per-provider approvals, format restrictions, minimum budgets and API quotas apply.
 
 ## What to try
 

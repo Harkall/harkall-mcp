@@ -1,7 +1,8 @@
-// One-time Reddit Ads sign-in for dubmeet-ads.
+// One-time Reddit Ads sign-in for the local setup (node server.ts with .env).
+// On Cloudflare, people connect Reddit on the Connections page instead.
 //
 //   node reddit-auth.ts            read-only access (adsread)
-//   node reddit-auth.ts --edit     also lets dubmeet-ads change campaigns (adsedit)
+//   node reddit-auth.ts --edit     also lets Harkall change campaigns (adsedit)
 //
 // Needs REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET in .env (from your Reddit Ads
 // developer app, whose redirect URI must be http://localhost:8765/callback).
@@ -40,11 +41,11 @@ const clientId = env.get("REDDIT_CLIENT_ID");
 const secret = env.get("REDDIT_CLIENT_SECRET");
 if (!clientId || !secret) {
   console.error(
-    "Fill REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET in /Users/martin/Code/dubmeet-ads-mcp/.env first, then run this again.",
+    `Fill REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET in ${ENV.pathname} first, then run this again.`,
   );
   process.exit(1);
 }
-const userAgent = env.get("REDDIT_USER_AGENT") || "dubmeet-ads/1.0 (ads reporting)";
+const userAgent = env.get("REDDIT_USER_AGENT") || "harkall/1.0 (ads reporting)";
 if (!env.get("REDDIT_USER_AGENT")) setEnv("REDDIT_USER_AGENT", userAgent);
 
 const state = randomBytes(16).toString("hex");
@@ -128,4 +129,4 @@ if (readEnv().get("REDDIT_ACCOUNT")) {
   }
 }
 const left = ["REDDIT_ACCOUNT", "REDDIT_CURRENCY"].filter((k) => !readEnv().get(k));
-console.log(left.length ? `Still to fill in .env: ${left.join(", ")}. Then restart Claude Code.` : "Done. Restart Claude Code to use it.");
+console.log(left.length ? `Still to fill in .env: ${left.join(", ")}. Then restart your MCP client.` : "Done. Restart your MCP client to use it.");
