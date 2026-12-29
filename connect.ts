@@ -1,0 +1,418 @@
+// How a user connects each ad platform: the platform's own sign-in page, the
+// exchange of its reply for tokens, and the list of ad accounts to pick from.
+// The operator's app credentials (one app per platform) come from settings;
+// nothing here is specific to one user until a connection is saved.
+import type { Platform } from "./api.ts";
+
+export type Ops = Record<string, string | undefined>;
+export type Account = {
+  id: string;
+  name?: string;
+  currency: string;
+  // Google only: the manager account the client account is reached through.
+  manager?: string;
+};
+export type Secret = Record<string, string>;
+export type Provider = {
+  label: string;
+  // Operator settings this provider needs before users can connect it.
+  needs: string[];
+  authorizeUrl(ops: Ops, redirect: string, state: string): string;
+  exchange(
+    ops: Ops,
+    query: URLSearchParams,
+    redirect: string,
+  ): Promise<{ secret: Secret; expiresAt?: number }>;
+  accounts(ops: Ops, secret: Secret): Promise<Account[]>;
+  // Settings the tools read (see api.ts) for a saved connection.
+  settings(ops: Ops, secret: Secret, account: Account): Ops;
+};
+
+type Json = Record<string, any>;
+async function call(url: string, init: RequestInit = {}, what = "request") {
+  const r = await fetch(url, {
+    ...init,
+    redirect: "error",
+    signal: AbortSignal.timeout(20000),
+  });
+  const body = (await r.json().catch(() => null)) as Json | null;
+  if (!r.ok || !body)
+    throw Error(
+      what + " failed (HTTP " + r.status + "). Try connecting again.",
+    );
+  return body;
+}
+const form = (values: Record<string, string>) => ({
+  method: "POST",
+  headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams(values),
+});
+const need = (ops: Ops, key: string) => {
+  const v = ops[key];
+  if (!v)
+    throw Error("This server isn't set up for that platform (" + key + ")");
+  return v;
+};
+const currency = (c: unknown) =>
+  typeof c === "string" && /^[A-Z]{3}$/.test(c) ? c : undefined;
+function keep(list: Partial<Account>[]): Account[] {
+  return list.flatMap((a) =>
+    a.id && currency(a.currency)
+      ? [{ ...a, id: String(a.id), currency: a.currency! }]
+      : [],
+  );
+}
+
+const googleApi = (ops: Ops) =>
+  "https://googleads.googleapis.com/" + (ops.GOOGLE_VERSION || "v24");
+async function googleAccess(ops: Ops, refresh: string) {
+  const t = await call(
+    "https://oauth2.googleapis.com/token",
+    form({
+      grant_type: "refresh_token",
+      refresh_token: refresh,
+      client_id: need(ops, "GOOGLE_CLIENT_ID"),
+      client_secret: need(ops, "GOOGLE_CLIENT_SECRET"),
+    }),
+    "Google sign-in",
+  );
+  return String(t.access_token);
+}
+
+const redditToken = (ops: Ops, values: Record<string, string>) =>
+  call(
+    "https://www.reddit.com/api/v1/access_token",
+    {
+      ...form(values),
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization:
+          "Basic " +
+          btoa(
+            need(ops, "REDDIT_CLIENT_ID") +
+              ":" +
+              need(ops, "REDDIT_CLIENT_SECRET"),
+          ),
+        "User-Agent": need(ops, "REDDIT_USER_AGENT"),
+      },
+    },
+    "Reddit sign-in",
+  );
+
+const tiktokApi = "https://business-api.tiktok.com/open_api/v1.3";
+
+export const providers: Record<Platform, Provider> = {
+  google: {
+    label: "Google Ads",
+    needs: [
+      "GOOGLE_CLIENT_ID",
+      "GOOGLE_CLIENT_SECRET",
+      "GOOGLE_DEVELOPER_TOKEN",
+    ],
+    authorizeUrl: (ops, redirect, state) =>
+      "https://accounts.google.com/o/oauth2/v2/auth?" +
+      new URLSearchParams({
+        client_id: need(ops, "GOOGLE_CLIENT_ID"),
+        redirect_uri: redirect,
+        response_type: "code",
+        scope: "https://www.googleapis.com/auth/adwords",
+        access_type: "offline",
+        prompt: "consent",
+        state,
+      }),
+    async exchange(ops, query, redirect) {
+      const t = await call(
+        "https://oauth2.googleapis.com/token",
+        form({
+          grant_type: "authorization_code",
+          code: query.get("code") ?? "",
+          redirect_uri: redirect,
+          client_id: need(ops, "GOOGLE_CLIENT_ID"),
+          client_secret: need(ops, "GOOGLE_CLIENT_SECRET"),
+        }),
+        "Google sign-in",
+      );
+      if (!t.refresh_token) throw Error("Google didn't allow offline access");
+      return { secret: { refresh: String(t.refresh_token) } };
+    },
+    async accounts(ops, secret) {
+      const access = await googleAccess(ops, secret.refresh);
+      const headers = (manager?: string): Record<string, string> => ({
+        Authorization: "Bearer " + access,
+        "developer-token": need(ops, "GOOGLE_DEVELOPER_TOKEN"),
+        "Content-Type": "application/json",
+        ...(manager ? { "login-customer-id": manager } : {}),
+      });
+      const search = (customer: string, query: string, manager?: string) =>
+        call(
+          googleApi(ops) + "/customers/" + customer + "/googleAds:search",
+          {
+            method: "POST",
+            headers: headers(manager),
+            body: JSON.stringify({ query }),
+          },
+          "Listing Google Ads accounts",
+        );
+      const list = await call(
+        googleApi(ops) + "/customers:listAccessibleCustomers",
+        { headers: headers() },
+        "Listing Google Ads accounts",
+      );
+      const found: Partial<Account>[] = [];
+      for (const name of (list.resourceNames ?? []).slice(0, 50)) {
+        const cid = String(name).split("/")[1];
+        if (!/^\d+$/.test(cid)) continue;
+        const me = (
+          await search(
+            cid,
+            "SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.manager FROM customer",
+          ).catch(() => ({ results: [] }))
+        ).results?.[0]?.customer;
+        if (!me) continue;
+        if (!me.manager) {
+          found.push({
+            id: me.id,
+            name: me.descriptiveName,
+            currency: me.currencyCode,
+          });
+          continue;
+        }
+        // A manager account: offer the client accounts directly under it.
+        const clients = await search(
+          cid,
+          "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, customer_client.manager FROM customer_client WHERE customer_client.level = 1",
+          cid,
+        ).catch(() => ({ results: [] }));
+        for (const r of clients.results ?? []) {
+          const c = r.customerClient;
+          if (c && !c.manager)
+            found.push({
+              id: c.id,
+              name:
+                (c.descriptiveName || c.id) +
+                " (via " +
+                (me.descriptiveName || cid) +
+                ")",
+              currency: c.currencyCode,
+              manager: cid,
+            });
+        }
+      }
+      return keep(found);
+    },
+    settings: (ops, secret, a) => ({
+      GOOGLE_ACCOUNT: a.id,
+      GOOGLE_CURRENCY: a.currency,
+      GOOGLE_MANAGER: a.manager,
+      GOOGLE_REFRESH_TOKEN: secret.refresh,
+      GOOGLE_CLIENT_ID: ops.GOOGLE_CLIENT_ID,
+      GOOGLE_CLIENT_SECRET: ops.GOOGLE_CLIENT_SECRET,
+      GOOGLE_DEVELOPER_TOKEN: ops.GOOGLE_DEVELOPER_TOKEN,
+      GOOGLE_VERSION: ops.GOOGLE_VERSION,
+    }),
+  },
+
+  meta: {
+    label: "Meta (Facebook and Instagram)",
+    needs: ["META_APP_ID", "META_APP_SECRET"],
+    authorizeUrl: (ops, redirect, state) =>
+      "https://www.facebook.com/" +
+      (ops.META_VERSION || "v25.0") +
+      "/dialog/oauth?" +
+      new URLSearchParams({
+        client_id: need(ops, "META_APP_ID"),
+        redirect_uri: redirect,
+        state,
+        scope: "ads_read,ads_management",
+        response_type: "code",
+      }),
+    async exchange(ops, query, redirect) {
+      const graph =
+        "https://graph.facebook.com/" + (ops.META_VERSION || "v25.0");
+      const app = {
+        client_id: need(ops, "META_APP_ID"),
+        client_secret: need(ops, "META_APP_SECRET"),
+      };
+      const short = await call(
+        graph +
+          "/oauth/access_token?" +
+          new URLSearchParams({
+            ...app,
+            redirect_uri: redirect,
+            code: query.get("code") ?? "",
+          }),
+        {},
+        "Meta sign-in",
+      );
+      // Swap for a long-lived token (about 60 days). Meta has no refresh
+      // tokens, so the user reconnects when it runs out.
+      const long = await call(
+        graph +
+          "/oauth/access_token?" +
+          new URLSearchParams({
+            ...app,
+            grant_type: "fb_exchange_token",
+            fb_exchange_token: String(short.access_token),
+          }),
+        {},
+        "Meta sign-in",
+      );
+      return {
+        secret: { token: String(long.access_token) },
+        expiresAt: long.expires_in
+          ? Date.now() + Number(long.expires_in) * 1000
+          : undefined,
+      };
+    },
+    async accounts(ops, secret) {
+      const r = await call(
+        "https://graph.facebook.com/" +
+          (ops.META_VERSION || "v25.0") +
+          "/me/adaccounts?" +
+          new URLSearchParams({
+            fields: "account_id,name,currency",
+            limit: "200",
+          }),
+        { headers: { Authorization: "Bearer " + secret.token } },
+        "Listing Meta ad accounts",
+      );
+      return keep(
+        (r.data ?? []).map((a: Json) => ({
+          id: a.account_id,
+          name: a.name,
+          currency: a.currency,
+        })),
+      );
+    },
+    settings: (ops, secret, a) => ({
+      META_ACCOUNT: a.id,
+      META_CURRENCY: a.currency,
+      META_TOKEN: secret.token,
+      META_VERSION: ops.META_VERSION,
+    }),
+  },
+
+  tiktok: {
+    label: "TikTok",
+    needs: ["TIKTOK_APP_ID", "TIKTOK_APP_SECRET"],
+    authorizeUrl: (ops, redirect, state) =>
+      "https://business-api.tiktok.com/portal/auth?" +
+      new URLSearchParams({
+        app_id: need(ops, "TIKTOK_APP_ID"),
+        redirect_uri: redirect,
+        state,
+      }),
+    async exchange(ops, query) {
+      const r = await call(
+        tiktokApi + "/oauth2/access_token/",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            app_id: need(ops, "TIKTOK_APP_ID"),
+            secret: need(ops, "TIKTOK_APP_SECRET"),
+            auth_code: query.get("auth_code") ?? query.get("code") ?? "",
+          }),
+        },
+        "TikTok sign-in",
+      );
+      if (r.code !== 0 || !r.data?.access_token)
+        throw Error("TikTok sign-in failed. Try connecting again.");
+      return {
+        secret: {
+          token: String(r.data.access_token),
+          advertisers: JSON.stringify(r.data.advertiser_ids ?? []),
+        },
+      };
+    },
+    async accounts(_ops, secret) {
+      const ids = (JSON.parse(secret.advertisers || "[]") as unknown[])
+        .map(String)
+        .slice(0, 100);
+      if (!ids.length) return [];
+      const r = await call(
+        tiktokApi +
+          "/advertiser/info/?" +
+          new URLSearchParams({
+            advertiser_ids: JSON.stringify(ids),
+            fields: JSON.stringify(["advertiser_id", "name", "currency"]),
+          }),
+        { headers: { "Access-Token": secret.token } },
+        "Listing TikTok advertisers",
+      );
+      return keep(
+        (r.data?.list ?? []).map((a: Json) => ({
+          id: a.advertiser_id,
+          name: a.name,
+          currency: a.currency,
+        })),
+      );
+    },
+    settings: (_ops, secret, a) => ({
+      TIKTOK_ACCOUNT: a.id,
+      TIKTOK_CURRENCY: a.currency,
+      TIKTOK_TOKEN: secret.token,
+    }),
+  },
+
+  reddit: {
+    label: "Reddit",
+    needs: ["REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "REDDIT_USER_AGENT"],
+    authorizeUrl: (ops, redirect, state) =>
+      "https://www.reddit.com/api/v1/authorize?" +
+      new URLSearchParams({
+        client_id: need(ops, "REDDIT_CLIENT_ID"),
+        response_type: "code",
+        state,
+        redirect_uri: redirect,
+        duration: "permanent",
+        scope: "adsread adsedit",
+      }),
+    async exchange(ops, query, redirect) {
+      const t = await redditToken(ops, {
+        grant_type: "authorization_code",
+        code: query.get("code") ?? "",
+        redirect_uri: redirect,
+      });
+      if (!t.refresh_token) throw Error("Reddit didn't allow lasting access");
+      return { secret: { refresh: String(t.refresh_token) } };
+    },
+    async accounts(ops, secret) {
+      const t = await redditToken(ops, {
+        grant_type: "refresh_token",
+        refresh_token: secret.refresh,
+      });
+      const api = (path: string) =>
+        call(
+          "https://ads-api.reddit.com/api/v3" + path,
+          {
+            headers: {
+              Authorization: "Bearer " + t.access_token,
+              "User-Agent": need(ops, "REDDIT_USER_AGENT"),
+            },
+          },
+          "Listing Reddit ad accounts",
+        );
+      const found: Partial<Account>[] = [];
+      for (const b of ((await api("/me/businesses")).data ?? []).slice(0, 20))
+        if (/^[a-zA-Z0-9_-]+$/.test(String(b.id)))
+          found.push(
+            ...((await api("/businesses/" + b.id + "/ad_accounts")).data ?? []),
+          );
+      return keep(found.filter((a) => /^[a-zA-Z0-9_-]+$/.test(String(a.id))));
+    },
+    settings: (ops, secret, a) => ({
+      REDDIT_ACCOUNT: a.id,
+      REDDIT_CURRENCY: a.currency,
+      REDDIT_REFRESH_TOKEN: secret.refresh,
+      REDDIT_CLIENT_ID: ops.REDDIT_CLIENT_ID,
+      REDDIT_CLIENT_SECRET: ops.REDDIT_CLIENT_SECRET,
+      REDDIT_USER_AGENT: ops.REDDIT_USER_AGENT,
+    }),
+  },
+};
+
+export const available = (ops: Ops) =>
+  (Object.keys(providers) as Platform[]).filter((p) =>
+    providers[p].needs.every((k) => ops[k]),
+  );

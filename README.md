@@ -1,10 +1,59 @@
-# Dubmeet Ads MCP
+# Harkall MCP
 
-Local TypeScript server for one account per provider. Connects directly to advertising APIs. No Markifact account, remote gateway or database. Requires Node.js 24 and npm. This release is a developer preview tested against simulated provider responses. It has no production certification.
+Open-source MCP server that lets an AI assistant read and manage Google Ads, Meta, TikTok and Reddit ad accounts. It connects directly to each network's API. There's no middleman service or database. Changes are only previewed until you confirm them.
+
+Run it two ways:
+- **Self-hosted on Cloudflare:** your own Worker on your own domain. Works with Claude, ChatGPT and any client that supports remote MCP connectors.
+- **Locally:** a stdio server on your computer, for Claude Code, Claude Desktop, Codex and similar clients. It reads one ad account per platform from a `.env` file.
+
+This is a developer preview tested against simulated provider responses. It has no production certification.
+
+## Self-host on Cloudflare
+
+Requires Node.js 24, npm and a Cloudflare account with a domain. Each person who signs in connects their own ad platforms on the server's Connections page, so no ad account details go in settings.
+
+1. Install and check:
+   ```sh
+   npm ci --ignore-scripts
+   npm run check
+   npm test
+   ```
+2. In `wrangler.jsonc`, set `routes` and `PUBLIC_URL` to your domain, for example `mcp.example.com` and `https://mcp.example.com`. Delete the KV namespace `id` so Wrangler creates your own.
+3. Sign in to Cloudflare with `npx wrangler login`.
+4. Create an app on each ad platform you want to offer (see below) and register the redirect URI `https://your-domain/connections/callback/<google|meta|tiktok|reddit>`.
+5. Add the secrets listed in `.dev.vars.example` with `npx wrangler secret put NAME`. At least:
+   - `TOKEN_ENCRYPTION_KEY`: 32 random bytes in base64. It encrypts stored ad platform tokens; losing it means everyone reconnects.
+   - `OWNER_PASSWORD`: at least 16 characters. It's how you sign in.
+   - The app credentials of each platform you offer. Platforms without them are hidden.
+6. Deploy and create the database:
+   ```sh
+   npm run deploy
+   npx wrangler d1 migrations apply harkall-mcp --remote
+   ```
+7. Open `https://your-domain/connections`, sign in and connect your ad platforms. Set a daily budget limit there too; budget changes are refused until you do.
+8. In your AI assistant, add a custom connector with the URL `https://your-domain/mcp` and allow it when the consent page opens.
+
+| Platform | App to create | Notes |
+|---|---|---|
+| Google Ads | OAuth client in Google Cloud, plus a Google Ads API developer token | Basic access is enough to start. Accounts under a manager account appear as "via" that manager. |
+| Meta | Meta app with Facebook Login and the Marketing API | Other people can only connect after Meta's App Review for `ads_management`. Meta tokens last about 60 days; the Connections page asks to reconnect when one expires. |
+| TikTok | TikTok for Business developer app | Needs TikTok's approval before others can connect. |
+| Reddit | Reddit app ("web app") with Ads API access | Needs Reddit's approval for Ads API access. |
+
+Upload of local media files (upload_creative for Google, Meta and TikTok) only works in the local setup. Reddit uploads by URL work on both.
+
+To try the Worker locally, copy `.dev.vars.example` to `.dev.vars`, fill it in, run `npx wrangler d1 migrations apply harkall-mcp --local`, then `npm run dev`.
+
+### Sign-in from another site
+
+Instead of the owner password, a server can let people sign in on another site, which is how harkall.com runs the hosted service. Set `IDENTITY_URL`, `IDENTITY_STATUS_URL` and a shared `IDENTITY_SECRET` of at least 32 characters. The other site has to:
+
+1. **Sign people in at `IDENTITY_URL`.** Harkall sends people there with `return_to` and `state` query parameters. After sign-in, send them to `return_to` with the same `state` and a `token` parameter. The token is `<payload>.<signature>`: the payload is base64url JSON `{"sub": "<stable user id, letters, digits, _ or -, up to 64>", "email": "...", "state": "<state>", "active": <true if they may use Harkall>, "exp": <unix seconds, at most 10 minutes ahead>}`, and the signature is base64url HMAC-SHA256 of the payload text with `IDENTITY_SECRET`. Only send people to `return_to` when it starts with this server's `PUBLIC_URL`.
+2. **Answer `IDENTITY_STATUS_URL`.** Harkall calls it with `sub`, `ts` (unix seconds) and `sig`, which is base64url HMAC-SHA256 of `status.<sub>.<ts>` with `IDENTITY_SECRET`. Check the signature and that `ts` is within 5 minutes, then reply `{"active": true}` or `{"active": false}`. Harkall checks this when an assistant connects, on account changes and before tool calls, at most every 5 minutes per user.
 
 ## Run locally
 
-From the extracted ads directory on macOS or Linux, run
+From this directory on macOS or Linux, run
 
 ```sh
 npm ci --ignore-scripts
@@ -19,9 +68,9 @@ For a network-free preview after installing dependencies, set REDDIT_ACCOUNT=123
 ```json
 {
   "mcpServers": {
-    "dubmeet-ads": {
+    "harkall": {
       "command": "node",
-      "args": ["--env-file=/absolute/path/ads/.env", "/absolute/path/ads/server.ts"]
+      "args": ["--env-file=/absolute/path/harkall-mcp/.env", "/absolute/path/harkall-mcp/server.ts"]
     }
   }
 }
@@ -30,16 +79,16 @@ For a network-free preview after installing dependencies, set REDDIT_ACCOUNT=123
 For Codex, the equivalent config.toml entry is
 
 ```toml
-[mcp_servers.dubmeet-ads]
+[mcp_servers.harkall]
 command = "node"
-args = ["--env-file=/absolute/path/ads/.env", "/absolute/path/ads/server.ts"]
+args = ["--env-file=/absolute/path/harkall-mcp/.env", "/absolute/path/harkall-mcp/server.ts"]
 ```
 
-Restart your client. Ask it to preview a Reddit campaign named "Dubmeet test" without a budget. A review code means the preview worked. Discard that code. Replace dummy settings with real credentials before testing reads. Running the server alone waits for MCP input on stdin. A hosted ChatGPT connection would require deploying a separately authenticated remote transport.
+Restart your client. Ask it to preview a Reddit campaign named "Harkall test" without a budget. A plain-language summary of the change means the preview worked. Say no when asked to apply it. Replace dummy settings with real credentials before testing reads. Running the server alone waits for MCP input on stdin.
 
-## Connect an account
+## Connect an account (local setup)
 
-Start with read-only access where available. Fill only the providers you need. Never paste credentials into chat. Use a private machine, store .env outside any shared project and use the same environment for previews and approvals. Shell environment values override the file. Each ACCOUNT is an advertiser account ID and CURRENCY is its actual three-letter uppercase billing currency. Verify these manually, especially for TikTok and Reddit. Restart after edits.
+Start with read-only access where available. Fill only the providers you need. Never paste credentials into chat. Locally, use a private machine and keep .env out of any shared folder. Shell environment values override the file. On Cloudflare, store them as secrets. Each ACCOUNT is an advertiser account ID and CURRENCY is its actual three-letter uppercase billing currency. Verify these manually, especially for TikTok and Reddit. Restart or redeploy after edits.
 
 | Provider | Settings and access |
 |---|---|
@@ -54,19 +103,15 @@ Use the provider's developer console and OAuth flow to obtain credentials. No OA
 
 - list_campaigns returns native status and budget fields. IDs are strings. Google and Reddit amounts are micros, Meta amounts are minor units and TikTok amounts are major units.
 - diagnose_delivery_issues checks enabled campaigns and standard groups. It cannot establish billing or moderation outcomes.
-- get_performance and compare_platforms accept inclusive dates up to 30 days. Example request — compare clicks, CTR, spend and CPC across google, meta, reddit and tiktok for the last seven complete days. Results use account currencies without FX conversion. Reddit uses UTC, other reports use provider days. Click definitions can differ. No Dubmeet conversion or revenue data is connected.
+- get_performance and compare_platforms accept inclusive dates up to 30 days. Example request — compare clicks, CTR, spend and CPC across google, meta, reddit and tiktok for the last seven complete days. Results use account currencies without FX conversion. Reddit uses UTC, other reports use provider days. Click definitions can differ. No conversion or revenue data from your own site is connected.
 - create_campaign previews a paused Google Search, Meta traffic, TikTok traffic or Reddit clicks campaign. Only use for ordinary commercial, nonpolitical ads outside special categories. Set MAX_DAILY_USD to a positive per-campaign ceiling. Supply daily in USD except for Reddit, which uses an ad-group budget set separately. Configure targeting, groups, ads, bidding and activation in the network UI. An empty campaign cannot deliver.
 - update_campaign renames. pause_campaign pauses. update_budget sets an existing campaign daily USD amount within the configured ceiling. Google shared budgets, lifetime budgets and ad-group budgets are excluded. A daily budget is not a hard spending cap.
 - upload_creative stages a local PNG/JPEG for Google or Meta, or MP4 for TikTok, up to 20 MiB from a dedicated MEDIA_DIR. Use simple filenames like hero.png. For Reddit Max supply a public HTTPS image URL and name. Reddit retrieves the URL, so avoid private URLs or access keys. Uploading creates an asset only.
 
 ## Review and apply
 
-The MCP never submits mutations. To apply one, independently check the account, campaign, current state and requested change. Within 15 minutes run the following yourself in the ads directory, replacing CODE with only the base64url review code.
+Change tools (create_campaign, update_campaign, pause_campaign, update_budget, upload_creative) only preview. Each returns a plain-language summary, such as "Pause campaign "Summer sale" in Reddit account 123. It will stop showing ads." The assistant tells you the summary and asks if you want to go ahead. If you agree, it calls apply_change. The server keeps pending changes in memory for 15 minutes. They're lost when the server restarts, and each one can be applied only once.
 
-```sh
-node --env-file=.env apply.ts CODE
-```
+Before applying, the server re-reads the account and campaign and refuses if anything changed since the preview. If your client supports MCP elicitation, the server then shows you the summary and asks you to confirm in the client. The model cannot answer that prompt for you. Clients without elicitation fall back to their own tool-approval prompt, so don't auto-approve apply_change there. For stronger separation, give this server read-only tokens and make changes from a separate environment.
 
-Inspect the freshly checked preview and request, then type APPLY followed by a space and the exact account ID if correct. Otherwise cancel. Review codes are readable, unsigned descriptions, never authorization. Keep them private. They can contain campaign data. For stronger separation use read-only tokens for MCP and a separate restricted write environment for the operator. Keep shell access to that environment outside AI clients.
-
-The local CLI records attempted code hashes under ~/.dubmeet-ads/attempts and blocks exact replay on that machine. State checks do not lock provider resources. After any error or timeout check Ads Manager before generating another preview. Start with a test account, compare reported totals against the native dashboard and verify the first paused creation there. Live API compatibility, account eligibility and spend remain the operator's responsibility.
+State checks do not lock provider resources. After any error or timeout check Ads Manager before generating another preview. Start with a test account, compare reported totals against the native dashboard and verify the first paused creation there. Live API compatibility, account eligibility and spend remain the operator's responsibility.

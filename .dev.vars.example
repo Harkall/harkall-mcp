@@ -1,0 +1,35 @@
+# Settings for the Cloudflare Worker. Locally, copy to .dev.vars; in
+# production, add each one with `npx wrangler secret put NAME`.
+# These are the operator's settings only. Each user connects their own ad
+# accounts on the Connections page, so no ad account goes here.
+
+# Address of this server. Production sets it in wrangler.jsonc.
+PUBLIC_URL=http://localhost:8787
+
+# Encrypts stored ad platform tokens. 32 random bytes, base64:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+TOKEN_ENCRYPTION_KEY=
+
+# Sign-in, self-hosted: one owner, at least 16 characters.
+OWNER_PASSWORD=
+
+# Sign-in through another site instead (harkall.com does this). Setting
+# IDENTITY_URL switches OWNER_PASSWORD off. See README, "Sign-in from another site".
+IDENTITY_URL=
+IDENTITY_STATUS_URL=
+IDENTITY_SECRET=
+
+# Your app on each ad platform. Leave a platform empty to hide it.
+# Redirect URI to register with each: <PUBLIC_URL>/connections/callback/<google|meta|tiktok|reddit>
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GOOGLE_DEVELOPER_TOKEN=
+GOOGLE_VERSION=
+META_APP_ID=
+META_APP_SECRET=
+META_VERSION=
+TIKTOK_APP_ID=
+TIKTOK_APP_SECRET=
+REDDIT_CLIENT_ID=
+REDDIT_CLIENT_SECRET=
+REDDIT_USER_AGENT=

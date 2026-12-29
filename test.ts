@@ -12,7 +12,8 @@ import {
   request,
 } from "./api.ts";
 import { build, change } from "./changes.ts";
-import { propose, review } from "./approval.ts";
+import { propose, review, apply, memoryStore } from "./approval.ts";
+const store = memoryStore();
 for (const p of platform.options) {
   const k = p.toUpperCase();
   process.env[k + "_ACCOUNT"] = "123";
@@ -137,16 +138,16 @@ test("Reddit diagnosis and changed state", async (t) => {
   assert.deepEqual((await diagnose("reddit", "1")).findings, [
     "No enabled ad groups",
   ]);
-  const ticket = await propose({
+  const ticket = await propose(store, {
     platform: "reddit",
     action: "pause",
     id: "1",
   });
-  await review(ticket.reviewCode);
+  await review(store, ticket.changeId);
   name = "new";
-  await assert.rejects(review(ticket.reviewCode), /changed/);
+  await assert.rejects(review(store, ticket.changeId), /changed/);
   await assert.rejects(
-    propose({ platform: "reddit", action: "pause", id: "2" }),
+    propose(store, { platform: "reddit", action: "pause", id: "2" }),
     /missing/,
   );
 });
@@ -183,13 +184,13 @@ test("real stdio client discovery and previews", async () => {
     }),
   );
   try {
-    assert.equal((await client.listTools()).tools.length, 9);
+    assert.equal((await client.listTools()).tools.length, 10);
     const r = await client.callTool({
       name: "create_campaign",
       arguments: { platform: "reddit", name: "Smoke" },
     });
-    assert.match(JSON.stringify(r.content), /reviewCode/);
-    const q = await propose({
+    assert.match(JSON.stringify(r.content), /changeId/);
+    const q = await propose(store, {
       platform: "meta",
       action: "create",
       name: "Smoke",
@@ -197,7 +198,7 @@ test("real stdio client discovery and previews", async () => {
     });
     process.env.META_ACCOUNT = "999";
     try {
-      await assert.rejects(review(q.reviewCode), /changed/);
+      await assert.rejects(review(store, q.changeId), /changed/);
     } finally {
       process.env.META_ACCOUNT = "123";
     }
@@ -213,7 +214,7 @@ test("upload previews omit file bytes and detect replacement", async () => {
   process.env.MEDIA_DIR = dir;
   try {
     writeFileSync(join(dir, "photo.png"), "secret test bytes");
-    const ticket = await propose({
+    const ticket = await propose(store, {
       action: "upload",
       platform: "google",
       filename: "photo.png",
@@ -224,18 +225,97 @@ test("upload previews omit file bytes and detect replacement", async () => {
       ),
     );
     writeFileSync(join(dir, "photo.png"), "changed");
-    await assert.rejects(review(ticket.reviewCode), /changed/);
+    await assert.rejects(review(store, ticket.changeId), /changed/);
   } finally {
     rmSync(dir, { recursive: true });
-    delete process.env.MEDIA_DIR;
+    Reflect.deleteProperty(process.env, "MEDIA_DIR");
   }
 });
 test("review expires", async (t) => {
-  const r = await propose({
+  const r = await propose(store, {
     action: "create",
     platform: "reddit",
     name: "Test",
   });
-  t.mock.method(Date, "now", () => r.expires + 1);
-  await assert.rejects(review(r.reviewCode), /Expired/);
+  const later = Date.now() + 16 * 60 * 1000;
+  t.mock.method(Date, "now", () => later);
+  await assert.rejects(review(store, r.changeId), /expired/);
+});
+test("apply asks for confirmation, submits once and blocks replay", async (t) => {
+  const writes: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: URL, init?: RequestInit) => {
+    if (init?.method === "PATCH") writes.push(String(url));
+    return Response.json({
+      data: [{ id: "1", configured_status: "ACTIVE", name: "Summer sale" }],
+    });
+  });
+  const { changeId, summary } = await propose(store, {
+    platform: "reddit",
+    action: "pause",
+    id: "1",
+  });
+  assert.equal(
+    summary,
+    'Pause campaign "Summer sale" in Reddit account 123. It will stop showing ads.',
+  );
+  assert.ok(!/reviewCode|base64/.test(JSON.stringify(summary)));
+  assert.equal(
+    (await apply(store, changeId, async () => false)).applied,
+    false,
+  );
+  assert.equal(writes.length, 0);
+  const done = await apply(store, changeId, async () => true);
+  assert.equal(done.applied, true);
+  assert.equal(writes.length, 1);
+  await assert.rejects(
+    apply(store, changeId, async () => true),
+    /No pending change/,
+  );
+  assert.equal(writes.length, 1);
+});
+import { seal, unseal, signToken, readToken } from "./seal.ts";
+import { withSettings, setting } from "./context.ts";
+import { account } from "./api.ts";
+test("stored tokens only decrypt for the row they were sealed for", async () => {
+  const key = Buffer.alloc(32, 7).toString("base64");
+  const sealed = await seal(key, { refresh: "r1" }, "alice:google");
+  assert.ok(!sealed.includes("r1"));
+  assert.deepEqual(await unseal(key, sealed, "alice:google"), {
+    refresh: "r1",
+  });
+  await assert.rejects(unseal(key, sealed, "bob:google"));
+  await assert.rejects(
+    unseal(Buffer.alloc(32, 8).toString("base64"), sealed, "alice:google"),
+  );
+});
+test("sign-in tokens reject tampering and the wrong secret", async () => {
+  const secret = "s".repeat(40);
+  const t = await signToken(secret, { sub: "u1", active: true });
+  assert.deepEqual(await readToken(secret, t), { sub: "u1", active: true });
+  const forged =
+    Buffer.from(JSON.stringify({ sub: "admin", active: true })).toString(
+      "base64url",
+    ) +
+    "." +
+    t.split(".")[1];
+  assert.equal(await readToken(secret, forged), undefined);
+  assert.equal(await readToken("x".repeat(40), t), undefined);
+});
+test("per-user settings never fall back to server settings", () => {
+  process.env.TIKTOK_ACCOUNT = "999";
+  try {
+    withSettings(
+      {
+        values: { GOOGLE_ACCOUNT: "111" },
+        missing: (k) => "not connected: " + k,
+      },
+      () => {
+        assert.equal(account("google"), "111");
+        assert.equal(setting("TIKTOK_ACCOUNT"), undefined);
+        assert.throws(() => account("tiktok"), /not connected: TIKTOK_ACCOUNT/);
+      },
+    );
+  } finally {
+    process.env.TIKTOK_ACCOUNT = "123";
+  }
 });

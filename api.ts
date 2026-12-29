@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { setting, missing } from "./context.ts";
 export const platform = z.enum(["google", "meta", "reddit", "tiktok"]);
 export type Platform = z.infer<typeof platform>;
 export const id = z.string().regex(/^\d{1,30}$/);
@@ -11,8 +12,8 @@ export function checkDates(d: Dates) {
   if (days < 0 || days >= 30) throw Error("Use 1–30 inclusive days");
 }
 export function required(key: string) {
-  const v = process.env[key];
-  if (!v) throw Error("Missing " + key);
+  const v = setting(key);
+  if (!v) throw Error(missing(key));
   return v;
 }
 export function account(p: Platform) {
@@ -38,7 +39,7 @@ export function root(p: Platform) {
         z
           .string()
           .regex(/^v\d+$/)
-          .parse(process.env.GOOGLE_VERSION || "v24") +
+          .parse(setting("GOOGLE_VERSION") || "v24") +
         "/customers/" +
         account(p)
       );
@@ -48,7 +49,7 @@ export function root(p: Platform) {
         z
           .string()
           .regex(/^v\d+\.0$/)
-          .parse(process.env.META_VERSION || "v25.0")
+          .parse(setting("META_VERSION") || "v25.0")
       );
     case "reddit":
       return "https://ads-api.reddit.com/api/v3";
@@ -65,10 +66,7 @@ export type RequestPlan = {
 };
 async function token(p: Platform) {
   const prefix = p.toUpperCase();
-  if (
-    (p !== "google" && p !== "reddit") ||
-    !process.env[prefix + "_REFRESH_TOKEN"]
-  )
+  if ((p !== "google" && p !== "reddit") || !setting(prefix + "_REFRESH_TOKEN"))
     return required(prefix + "_TOKEN");
   const client = required(prefix + "_CLIENT_ID"),
     secret = required(prefix + "_CLIENT_SECRET");
@@ -109,8 +107,8 @@ export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
       : { Authorization: "Bearer " + auth };
   if (p === "google") {
     headers["developer-token"] = required("GOOGLE_DEVELOPER_TOKEN");
-    if (process.env.GOOGLE_MANAGER)
-      headers["login-customer-id"] = id.parse(process.env.GOOGLE_MANAGER);
+    const manager = setting("GOOGLE_MANAGER");
+    if (manager) headers["login-customer-id"] = id.parse(manager);
   }
   if (p === "reddit") headers["User-Agent"] = required("REDDIT_USER_AGENT");
   if (plan.body) headers["Content-Type"] = "application/json";

@@ -1,36 +1,158 @@
-import { prepare } from "./changes.ts";
+import { prepare, type Change } from "./changes.ts";
 import { isDeepStrictEqual } from "node:util";
-import { root } from "./api.ts";
-export async function propose(input: unknown) {
-  const { preview } = await prepare(input);
-  const ticket = {
-    preview,
-    expires: Date.now() + 900000,
-    endpoint: root(preview.change.platform),
-  };
+import { randomBytes } from "node:crypto";
+import { request, type Row } from "./api.ts";
+const TTL = 15 * 60 * 1000;
+type Preview = Awaited<ReturnType<typeof prepare>>["preview"];
+export type Pending = { preview: Preview; expires: number };
+// Where previewed changes wait for approval: process memory when run
+// locally, Durable Object storage on Cloudflare.
+export interface PendingStore {
+  get(id: string): Promise<Pending | undefined>;
+  set(id: string, entry: Pending): Promise<void>;
+  // Resolves true only for the caller that actually removed the entry.
+  delete(id: string): Promise<boolean>;
+}
+export function memoryStore(): PendingStore {
+  const map = new Map<string, Pending>();
   return {
-    ...ticket,
-    applied: false,
-    reviewCode: Buffer.from(JSON.stringify(ticket)).toString("base64url"),
+    async get(id) {
+      return map.get(id);
+    },
+    async set(id, entry) {
+      const now = Date.now();
+      for (const [k, v] of map) if (v.expires < now) map.delete(k);
+      map.set(id, entry);
+    },
+    async delete(id) {
+      return map.delete(id);
+    },
   };
 }
-export async function review(code: string) {
-  if (!/^[a-zA-Z0-9_-]{1,16000}$/.test(code))
-    throw Error("Invalid review code");
-  const { preview, expires, endpoint } = JSON.parse(
-    Buffer.from(code, "base64url").toString(),
-  );
+const names: Record<Change["platform"], string> = {
+  google: "Google Ads",
+  meta: "Meta",
+  reddit: "Reddit",
+  tiktok: "TikTok",
+};
+const usd = (x: number) =>
+  "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2 }) + " a day";
+export function describe(preview: Preview) {
+  const x = preview.change,
+    where = names[x.platform] + " account " + preview.account;
+  const campaign = (c: Row | undefined, key: string) =>
+    c?.name ? 'campaign "' + c.name + '"' : "campaign " + key;
+  switch (x.action) {
+    case "create":
+      return (
+        'Create a new paused campaign "' +
+        x.name +
+        '" in ' +
+        where +
+        (x.daily ? " with a budget of " + usd(x.daily) : "") +
+        ". It won't spend until you finish and turn it on in " +
+        names[x.platform] +
+        "."
+      );
+    case "rename":
+      return (
+        "Rename " +
+        campaign(preview.before, x.id) +
+        ' to "' +
+        x.name +
+        '" in ' +
+        where +
+        "."
+      );
+    case "pause":
+      return (
+        "Pause " +
+        campaign(preview.before, x.id) +
+        " in " +
+        where +
+        ". It will stop showing ads."
+      );
+    case "budget":
+      return (
+        "Change the daily budget of " +
+        campaign(preview.before, x.id) +
+        " in " +
+        where +
+        " to " +
+        usd(x.daily) +
+        ". This can change how much you spend."
+      );
+    case "upload":
+      return (
+        'Upload "' +
+        x.filename +
+        '" (' +
+        Math.ceil((preview.media?.bytes ?? 0) / 1024) +
+        " KB) to " +
+        where +
+        "."
+      );
+    case "reddit_image":
+      return (
+        'Add the image "' + x.name + '" from ' + x.url + " to " + where + "."
+      );
+  }
+}
+export async function propose(store: PendingStore, input: unknown) {
+  const { preview } = await prepare(input);
+  const now = Date.now();
+  const changeId = "chg_" + randomBytes(6).toString("hex");
+  await store.set(changeId, {
+    preview: JSON.parse(JSON.stringify(preview)),
+    expires: now + TTL,
+  });
+  return {
+    applied: false,
+    summary: describe(preview),
+    changeId,
+    expiresInMinutes: TTL / 60000,
+    preview,
+  };
+}
+export async function review(store: PendingStore, changeId: string) {
+  const entry = await store.get(changeId);
+  if (!entry) throw Error("No pending change with that ID. Preview again.");
+  if (entry.expires < Date.now()) {
+    await store.delete(changeId);
+    throw Error("This preview expired. Preview again.");
+  }
+  const current = await prepare(entry.preview.change);
   if (
-    !Number.isSafeInteger(expires) ||
-    expires < Date.now() ||
-    expires > Date.now() + 900000
+    !isDeepStrictEqual(
+      entry.preview,
+      JSON.parse(JSON.stringify(current.preview)),
+    )
   )
-    throw Error("Expired");
-  const current = await prepare(preview.change);
-  if (
-    !isDeepStrictEqual(preview, JSON.parse(JSON.stringify(current.preview))) ||
-    endpoint !== root(current.preview.change.platform)
-  )
-    throw Error("Account, media or campaign changed. Preview again.");
-  return { ...current, endpoint };
+    throw Error(
+      "The account, campaign or file changed since the preview. Preview again.",
+    );
+  return { ...current, summary: describe(current.preview) };
+}
+// Re-checks live state, asks for confirmation, then submits exactly once.
+export async function apply(
+  store: PendingStore,
+  changeId: string,
+  confirm: (checked: Awaited<ReturnType<typeof review>>) => Promise<boolean>,
+) {
+  const checked = await review(store, changeId);
+  if (!(await confirm(checked)))
+    return {
+      applied: false,
+      summary: checked.summary,
+      reason: "Not confirmed",
+    };
+  const fresh = await review(store, changeId);
+  // Remove before sending so a second call can never resend it.
+  if (!(await store.delete(changeId)))
+    throw Error("This change was already applied.");
+  return {
+    applied: true,
+    summary: fresh.summary,
+    result: await request(fresh.preview.change.platform, fresh.plan),
+  };
 }
