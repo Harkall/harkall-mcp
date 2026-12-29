@@ -17,6 +17,8 @@
     // another site"). Self-hosting? Delete these two to sign in with OWNER_PASSWORD.
     "IDENTITY_URL": "https://harkall.com/mcp/login",
     "IDENTITY_STATUS_URL": "https://harkall.com/api/mcp/status",
+    // harkall.com shows the Connections page and calls /api/connections.
+    "CONNECTIONS_URL": "https://harkall.com/connections",
     // Public ad platform settings (harkall.com). The secrets go in with
     // `wrangler secret put`: GOOGLE_CLIENT_SECRET,
     // META_APP_SECRET, TIKTOK_APP_ID, TIKTOK_APP_SECRET,

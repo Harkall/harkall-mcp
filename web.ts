@@ -17,12 +17,16 @@ import {
   type Secret,
 } from "./connect.ts";
 import type { Settings } from "./context.ts";
-import { randomId, readToken, seal, sign, unseal } from "./seal.ts";
+import { randomId, readToken, seal, sign, unseal, verify } from "./seal.ts";
 
 export type Env = Cloudflare.Env & { OAUTH_PROVIDER: OAuthHelpers };
 const ops = (env: Env) => env as unknown as Ops;
 const base = (env: Env) => env.PUBLIC_URL.replace(/\/$/, "");
 const external = (env: Env) => !!ops(env).IDENTITY_URL;
+// Where people manage connections: the identity site's page if it has one
+// (CONNECTIONS_URL, such as https://harkall.com/connections), else this server's.
+const manage = (env: Env) =>
+  ops(env).CONNECTIONS_URL || base(env) + "/connections";
 
 // ---------------------------------------------------------------- HTML
 
@@ -300,6 +304,7 @@ async function save(
   secret: Secret,
   a: Account,
   expiresAt?: number,
+  back = false,
 ) {
   const sealed = await seal(
     ops(env).TOKEN_ENCRYPTION_KEY ?? "",
@@ -320,7 +325,9 @@ async function save(
       Date.now(),
     )
     .run();
-  return redirect("/connections?connected=" + p);
+  return redirect(
+    (back ? manage(env) : "/connections") + "?connected=" + p,
+  );
 }
 
 async function connectionsPage(env: Env, userId: string, url: URL) {
@@ -352,16 +359,23 @@ async function connectionsPage(env: Env, userId: string, url: URL) {
   );
 }
 
-async function startConnect(env: Env, userId: string, p: Platform) {
+async function startConnect(
+  env: Env,
+  userId: string,
+  p: Platform,
+  back = false,
+) {
   if (!available(ops(env)).includes(p))
     return message(
       "Not available",
       "This server isn't set up for that platform.",
     );
   const state = randomId();
-  await env.OAUTH_KV.put("connect:" + state, JSON.stringify({ userId, p }), {
-    expirationTtl: 600,
-  });
+  await env.OAUTH_KV.put(
+    "connect:" + state,
+    JSON.stringify({ userId, p, back }),
+    { expirationTtl: 600 },
+  );
   return redirect(
     providers[p].authorizeUrl(
       ops(env),
@@ -373,10 +387,11 @@ async function startConnect(env: Env, userId: string, p: Platform) {
 
 async function finishConnect(env: Env, userId: string, p: Platform, url: URL) {
   const state = url.searchParams.get("state") ?? "";
-  const pending = await env.OAUTH_KV.get<{ userId: string; p: Platform }>(
-    "connect:" + state,
-    "json",
-  );
+  const pending = await env.OAUTH_KV.get<{
+    userId: string;
+    p: Platform;
+    back?: boolean;
+  }>("connect:" + state, "json");
   if (!pending || pending.userId !== userId || pending.p !== p)
     return message("Connection expired", "Please start connecting again.");
   await env.OAUTH_KV.delete("connect:" + state);
@@ -399,13 +414,13 @@ async function finishConnect(env: Env, userId: string, p: Platform, url: URL) {
       "That sign-in has no ad accounts Harkall can use. Check you picked the right login, then try again.",
     );
   if (accounts.length === 1)
-    return save(env, userId, p, secret, accounts[0], expiresAt);
+    return save(env, userId, p, secret, accounts[0], expiresAt, pending.back);
   const pick = randomId();
   await env.OAUTH_KV.put(
     "pick:" + pick,
     await seal(
       ops(env).TOKEN_ENCRYPTION_KEY ?? "",
-      { p, secret, expiresAt, accounts },
+      { p, secret, expiresAt, accounts, back: pending.back },
       "pick:" + userId,
     ),
     { expirationTtl: 600 },
@@ -430,15 +445,16 @@ async function finishPick(request: Request, env: Env, userId: string) {
   if (!sealed)
     return message("Choice expired", "Please start connecting again.");
   await env.OAUTH_KV.delete(key);
-  const { p, secret, expiresAt, accounts } = await unseal<{
+  const { p, secret, expiresAt, accounts, back } = await unseal<{
     p: Platform;
     secret: Secret;
     expiresAt?: number;
     accounts: Account[];
+    back?: boolean;
   }>(ops(env).TOKEN_ENCRYPTION_KEY ?? "", sealed, "pick:" + userId);
   const a = accounts[Number(form.get("account"))];
   if (!a) return message("Pick an account", "Please start connecting again.");
-  return save(env, userId, p, secret, a, expiresAt);
+  return save(env, userId, p, secret, a, expiresAt, back);
 }
 
 // ---------------------------------------------------------------- tool settings
@@ -475,7 +491,7 @@ export async function userSettings(
     .bind(userId)
     .first<{ max_daily_usd: number | null }>();
   if (user?.max_daily_usd) values.MAX_DAILY_USD = String(user.max_daily_usd);
-  const where = base(env) + "/connections";
+  const where = manage(env);
   return {
     values,
     missing(key) {
@@ -503,7 +519,7 @@ export async function userSettings(
 export async function describeConnections(env: Env, userId: string) {
   const rows = await connections(env, userId);
   return {
-    manage: base(env) + "/connections",
+    manage: manage(env),
     connected: rows.map((r) => ({
       platform: r.platform,
       account: r.account_name || r.account_id,
@@ -515,6 +531,135 @@ export async function describeConnections(env: Env, userId: string) {
       (p) => !rows.some((r) => r.platform === p),
     ),
   };
+}
+
+// ---------------------------------------------------------------- identity site
+
+// The identity site (harkall.com) shows the Connections page itself. It reads
+// and changes a user's connections with signed calls, and starts a connection
+// by sending the person to /connections/go with a signed link. See README.
+const SIGNED_FOR = 300;
+const fresh = (ts: unknown) =>
+  typeof ts === "number" &&
+  Number.isInteger(ts) &&
+  Math.abs(Date.now() / 1000 - ts) <= SIGNED_FOR;
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+
+async function connectionsState(env: Env, userId: string) {
+  const rows = await connections(env, userId);
+  const user = await env.DB.prepare(
+    "SELECT max_daily_usd FROM users WHERE id = ?",
+  )
+    .bind(userId)
+    .first<{ max_daily_usd: number | null }>();
+  return {
+    platforms: available(ops(env)).map((p) => {
+      const r = rows.find((x) => x.platform === p);
+      return {
+        platform: p,
+        label: providers[p].label,
+        connected: !!r,
+        expired: r ? expired(r) : false,
+        account: r ? r.account_name || r.account_id : null,
+        accountId: r?.account_id ?? null,
+        currency: r?.currency ?? null,
+      };
+    }),
+    maxDailyUsd: user?.max_daily_usd ?? null,
+  };
+}
+
+// POST /api/connections, body {sub, ts, action: "list" | "disconnect" |
+// "limit", platform?, max?}, header X-Harkall-Signature: base64url
+// HMAC-SHA256 of the body with IDENTITY_SECRET. Answers the user's state.
+async function connectionsApi(request: Request, env: Env) {
+  if (!external(env) || request.method !== "POST")
+    return new Response("Not found", { status: 404 });
+  const body = await request.text();
+  if (
+    body.length > 4096 ||
+    !(await verify(
+      ops(env).IDENTITY_SECRET ?? "",
+      body,
+      request.headers.get("X-Harkall-Signature") ?? "",
+    ))
+  )
+    return json({ error: "Bad signature" }, 401);
+  let call: {
+    sub?: unknown;
+    ts?: unknown;
+    action?: unknown;
+    platform?: unknown;
+    max?: unknown;
+  };
+  try {
+    call = JSON.parse(body);
+  } catch {
+    return json({ error: "Bad request" }, 400);
+  }
+  const sub = typeof call.sub === "string" ? call.sub : "";
+  if (!/^[\w-]{1,64}$/.test(sub) || !fresh(call.ts))
+    return json({ error: "Bad request" }, 400);
+  if (call.action === "disconnect") {
+    const p = platform.safeParse(call.platform);
+    if (!p.success) return json({ error: "Unknown platform" }, 400);
+    await env.DB.prepare(
+      "DELETE FROM connections WHERE user_id = ? AND platform = ?",
+    )
+      .bind(sub, p.data)
+      .run();
+  } else if (call.action === "limit") {
+    const max =
+      call.max === null ? null : Math.round(Number(call.max) * 100) / 100;
+    if (max !== null && !(max >= 1 && max <= 1000000))
+      return json({ error: "Use $1 to $1,000,000 a day, or none." }, 400);
+    await env.DB.prepare(
+      "INSERT INTO users (id, created_at, max_daily_usd) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET max_daily_usd = excluded.max_daily_usd",
+    )
+      .bind(sub, Date.now(), max)
+      .run();
+  } else if (call.action !== "list")
+    return json({ error: "Unknown action" }, 400);
+  return json(await connectionsState(env, sub));
+}
+
+// GET /connections/go?platform&sub&ts&sig, sig = HMAC of
+// "connect.<sub>.<platform>.<ts>": start connecting for the signed-in user,
+// then send them back to CONNECTIONS_URL.
+async function connectGo(request: Request, env: Env, url: URL) {
+  if (!external(env)) return new Response("Not found", { status: 404 });
+  const q = url.searchParams;
+  const sub = q.get("sub") ?? "";
+  const p = platform.safeParse(q.get("platform"));
+  const ts = Number(q.get("ts"));
+  if (
+    !p.success ||
+    !fresh(ts) ||
+    !(await verify(
+      ops(env).IDENTITY_SECRET ?? "",
+      "connect." + sub + "." + p.data + "." + ts,
+      q.get("sig") ?? "",
+    ))
+  )
+    return message(
+      "Link expired",
+      `Please start again from <a href="${escape(manage(env))}">your Connections page</a>.`,
+    );
+  const who = await session(request, env);
+  if (!who || who.userId !== sub)
+    // Signs in (again) through the identity site, then comes back here.
+    return redirect(
+      "/login?next=" + encodeURIComponent(url.pathname + url.search),
+    );
+  if (!(await subscribed(env, who.userId))) return inactive(env);
+  return startConnect(env, who.userId, p.data, true);
 }
 
 // ---------------------------------------------------------------- routing
@@ -532,6 +677,10 @@ export async function site(request: Request, env: Env): Promise<Response> {
     if (path === "/login/callback")
       return await loginCallback(request, env, url);
     if (path === "/authorize") return await authorize(request, env, url);
+    if (path === "/api/connections")
+      return await connectionsApi(request, env);
+    if (path === "/connections/go" && request.method === "GET")
+      return await connectGo(request, env, url);
     if (path === "/logout" && request.method === "POST") {
       const id = cookie(request, COOKIE);
       if (id) await env.OAUTH_KV.delete("session:" + id);
@@ -539,6 +688,9 @@ export async function site(request: Request, env: Env): Promise<Response> {
     }
     if (path !== "/connections" && !path.startsWith("/connections/"))
       return new Response("Not found", { status: 404 });
+    // The identity site has its own Connections page: use that one.
+    if (path === "/connections" && ops(env).CONNECTIONS_URL)
+      return redirect(manage(env) + url.search);
     const who = await session(request, env);
     if (!who)
       return redirect(
