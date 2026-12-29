@@ -11,7 +11,13 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "mcp.harkall.com", "custom_domain": true }],
-  "vars": { "PUBLIC_URL": "https://mcp.harkall.com" },
+  "vars": {
+    "PUBLIC_URL": "https://mcp.harkall.com",
+    // Sign-in and subscription checks on harkall.com (see README, "Sign-in from
+    // another site"). Self-hosting? Delete these two to sign in with OWNER_PASSWORD.
+    "IDENTITY_URL": "https://harkall.com/mcp/login",
+    "IDENTITY_STATUS_URL": "https://harkall.com/api/mcp/status"
+  },
   "durable_objects": {
     "bindings": [{ "name": "MCP_OBJECT", "class_name": "HarkallMCP" }]
   },
