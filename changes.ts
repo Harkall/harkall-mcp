@@ -58,8 +58,10 @@ const post = (path: string, body: Row): RequestPlan => ({
   body,
 });
 function media(x: Extract<Change, { action: "upload" }>) {
-  const p = x.platform,
-    a = account(p),
+  const p = x.platform;
+  if (p === "linkedin")
+    throw Error("Add LinkedIn ads and images in Campaign Manager.");
+  const a = account(p),
     file = x.filename;
   const path = resolve(required("MEDIA_DIR"), file);
   const stat = lstatSync(path);
@@ -125,6 +127,10 @@ export function build(x: Change, c?: Row): RequestPlan {
   const create = x.action === "create",
     key = create ? "" : x.id;
   const amount = "daily" in x ? x.daily : undefined;
+  if (create && p === "linkedin")
+    throw Error(
+      "Create LinkedIn campaigns in Campaign Manager: they need a campaign group, targeting and bidding. Harkall can then rename, pause and change budgets.",
+    );
   if (create && p === "reddit" && amount !== undefined)
     throw Error(
       "Omit daily for Reddit. Set the budget on the ad group in Ads Manager.",
@@ -247,6 +253,28 @@ export function build(x: Change, c?: Row): RequestPlan {
               : budget
                 ? { goal_value: micro }
                 : { name: label },
+        },
+      };
+    case "linkedin":
+      if (budget && !c?.budget?.daily)
+        throw Error("Requires an existing LinkedIn campaign daily budget");
+      return {
+        method: "POST",
+        path: "/adAccounts/" + a + "/adCampaigns/" + key,
+        headers: { "X-RestLi-Method": "PARTIAL_UPDATE" },
+        body: {
+          patch: {
+            $set: pause
+              ? { status: "PAUSED" }
+              : budget
+                ? {
+                    dailyBudget: {
+                      amount: (cents / 100).toFixed(2),
+                      currencyCode: "USD",
+                    },
+                  }
+                : { name: label },
+          },
         },
       };
     case "tiktok":

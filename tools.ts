@@ -71,7 +71,7 @@ export function registerTools(
   );
   tool(
     "diagnose_delivery_issues",
-    "Inspect campaign and standard ad group statuses.",
+    "Inspect campaign and standard ad group statuses (LinkedIn: the campaign's ads).",
     { platform, id },
     (x) => diagnose(x.platform, x.id),
   );
@@ -84,7 +84,7 @@ export function registerTools(
   tool(
     "compare_platforms",
     "Compare native currency totals separately. Returns errors per platform.",
-    { platforms: z.array(platform).min(2).max(4), ...range },
+    { platforms: z.array(platform).min(2).max(5), ...range },
     async (x) =>
       Promise.all(
         [...new Set(x.platforms)].map(async (p) => {
@@ -101,7 +101,7 @@ export function registerTools(
     " Preview only: nothing changes yet. Tell the user the summary in plain words and ask if they want to go ahead. If they agree, call apply_change with the changeId. The changeId is internal: don't show it to the user.";
   tool(
     "create_campaign",
-    "Paused nonpolitical standard Search or traffic campaign shell. Daily USD required except Reddit where it must be omitted." +
+    "Paused nonpolitical standard Search or traffic campaign shell. Daily USD required except Reddit where it must be omitted. Not for LinkedIn: create those in Campaign Manager." +
       note,
     { platform, name, daily: daily.optional() },
     (x) => propose(store, { ...x, action: "create" }),
@@ -127,7 +127,7 @@ export function registerTools(
   );
   tool(
     "upload_creative",
-    "Google or Meta image, TikTok MP4 from MEDIA_DIR. Reddit Max requires public HTTPS url and name instead." +
+    "Google or Meta image, TikTok MP4 from MEDIA_DIR. Reddit Max requires public HTTPS url and name instead. Not for LinkedIn." +
       note,
     {
       platform,

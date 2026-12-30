@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { setting, missing } from "./context.ts";
-export const platform = z.enum(["google", "meta", "reddit", "tiktok"]);
+export const platform = z.enum([
+  "google",
+  "meta",
+  "reddit",
+  "tiktok",
+  "linkedin",
+]);
 export type Platform = z.infer<typeof platform>;
 export const id = z.string().regex(/^\d{1,30}$/);
 export type Row = Record<string, any>;
@@ -55,18 +61,39 @@ export function root(p: Platform) {
       return "https://ads-api.reddit.com/api/v3";
     case "tiktok":
       return "https://business-api.tiktok.com/open_api/v1.3";
+    case "linkedin":
+      return "https://api.linkedin.com/rest";
   }
 }
+// LinkedIn wants a dated version on every call; each is supported a year.
+export const linkedinVersion = (v?: string) =>
+  z
+    .string()
+    .regex(/^20\d{4}$/)
+    .parse(v || "202611");
+export const linkedinHeaders = (v?: string) => ({
+  "Linkedin-Version": linkedinVersion(v),
+  "X-Restli-Protocol-Version": "2.0.0",
+});
+// Rest.li dates: (year:2026,month:12,day:1). Its parentheses stay unencoded.
+const restliDate = (s: string) => {
+  const [year, month, day] = s.split("-").map(Number);
+  return "(year:" + year + ",month:" + month + ",day:" + day + ")";
+};
+// The numeric ID at the end of a LinkedIn URN (urn:li:sponsoredCampaign:7).
+export const urnId = (x: unknown) =>
+  typeof x === "string" ? x.split(":").pop() : undefined;
 export type RequestPlan = {
   path: string;
   method?: "POST" | "PATCH";
   body?: Row;
   query?: Row;
   form?: FormData;
+  headers?: Record<string, string>;
 };
 async function token(p: Platform) {
   const prefix = p.toUpperCase();
-  if ((p !== "google" && p !== "reddit") || !setting(prefix + "_REFRESH_TOKEN"))
+  if (p === "meta" || p === "tiktok" || !setting(prefix + "_REFRESH_TOKEN"))
     return required(prefix + "_TOKEN");
   const client = required(prefix + "_CLIENT_ID"),
     secret = required(prefix + "_CLIENT_SECRET");
@@ -75,7 +102,7 @@ async function token(p: Platform) {
     grant_type: "refresh_token",
     refresh_token: required(prefix + "_REFRESH_TOKEN"),
   });
-  if (p === "google") {
+  if (p !== "reddit") {
     body.set("client_id", client);
     body.set("client_secret", secret);
   } else {
@@ -84,9 +111,11 @@ async function token(p: Platform) {
     headers["User-Agent"] = required("REDDIT_USER_AGENT");
   }
   const r = await fetch(
-    p === "google"
-      ? "https://oauth2.googleapis.com/token"
-      : "https://www.reddit.com/api/v1/access_token",
+    {
+      google: "https://oauth2.googleapis.com/token",
+      reddit: "https://www.reddit.com/api/v1/access_token",
+      linkedin: "https://www.linkedin.com/oauth/v2/accessToken",
+    }[p],
     {
       method: "POST",
       headers,
@@ -114,6 +143,9 @@ export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
     if (manager) headers["login-customer-id"] = id.parse(manager);
   }
   if (p === "reddit") headers["User-Agent"] = required("REDDIT_USER_AGENT");
+  if (p === "linkedin")
+    Object.assign(headers, linkedinHeaders(setting("LINKEDIN_VERSION")));
+  Object.assign(headers, plan.headers);
   if (plan.body) headers["Content-Type"] = "application/json";
   const url = new URL(root(p) + plan.path);
   for (const [key, value] of Object.entries(plan.query || {}))
@@ -129,7 +161,11 @@ export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
     redirect: "error",
     signal: AbortSignal.timeout(45000),
   });
-  const obj = (await res.json().catch(() => null)) as Row | null;
+  // LinkedIn answers a successful update with 204 and no body.
+  const obj =
+    res.status === 204
+      ? {}
+      : ((await res.json().catch(() => null)) as Row | null);
   if (
     !res.ok ||
     !obj ||
@@ -161,6 +197,7 @@ export function readPlan(
   kind: "campaigns" | "groups" | "report",
   cursor?: string,
   d?: Dates,
+  campaign?: string,
 ): RequestPlan {
   const a = account(p),
     groups = kind === "groups",
@@ -168,6 +205,43 @@ export function readPlan(
   if (report && !d) throw Error("Dates required");
   if (d) checkDates(d);
   switch (p) {
+    case "linkedin": {
+      // Rest.li queries go in the path as is: URLSearchParams would encode
+      // the parentheses LinkedIn needs.
+      const page = cursor ? "&pageToken=" + encodeURIComponent(cursor) : "";
+      if (report)
+        return {
+          path:
+            "/adAnalytics?q=analytics&pivot=CAMPAIGN&timeGranularity=ALL&dateRange=(start:" +
+            restliDate(d!.start) +
+            ",end:" +
+            restliDate(d!.end) +
+            ")&accounts=List(urn%3Ali%3AsponsoredAccount%3A" +
+            a +
+            ")&fields=impressions,clicks,costInLocalCurrency,pivotValues",
+        };
+      if (groups)
+        return {
+          path:
+            "/adAccounts/" +
+            a +
+            "/creatives?q=criteria&pageSize=100" +
+            (campaign
+              ? "&campaigns=List(urn%3Ali%3AsponsoredCampaign%3A" +
+                id.parse(campaign) +
+                ")"
+              : "") +
+            page,
+          headers: { "X-RestLi-Method": "FINDER" },
+        };
+      return {
+        path:
+          "/adAccounts/" +
+          a +
+          "/adCampaigns?q=search&search=(status:(values:List(ACTIVE,PAUSED,DRAFT,COMPLETED,CANCELED,ARCHIVED)))&pageSize=100" +
+          page,
+      };
+    }
     case "google":
       return gsearch(
         report
@@ -258,15 +332,18 @@ export async function rows(
   p: Platform,
   kind: "campaigns" | "groups" | "report",
   d?: Dates,
+  campaign?: string,
 ) {
   const all: Row[] = [];
   let cursor: string | undefined, redditQuery: Row | undefined;
   for (let i = 0; i < 100; i++) {
-    const plan = readPlan(p, kind, cursor, d);
+    const plan = readPlan(p, kind, cursor, d, campaign);
     if (redditQuery) plan.query = redditQuery;
     const r = await request(p, plan);
     const list =
-      p === "google"
+      p === "linkedin"
+        ? r.elements
+        : p === "google"
         ? (r.results ?? [])
         : p === "tiktok"
           ? r.data?.list
@@ -284,7 +361,9 @@ export async function rows(
       continue;
     }
     cursor =
-      p === "google"
+      p === "linkedin"
+        ? r.metadata?.nextPageToken || undefined
+        : p === "google"
         ? r.nextPageToken
         : p === "meta"
           ? r.paging?.next
@@ -300,7 +379,13 @@ export async function rows(
 export function normalize(p: Platform, r: Row) {
   const m = r.metrics ?? r;
   const amount =
-    Number(p === "google" ? m.costMicros : m.spend) /
+    Number(
+      p === "linkedin"
+        ? m.costInLocalCurrency
+        : p === "google"
+          ? m.costMicros
+          : m.spend,
+    ) /
     (p === "google" || p === "reddit" ? 1e6 : 1);
   const clicks = Number(m.clicks),
     impressions = Number(m.impressions);
@@ -310,7 +395,11 @@ export function normalize(p: Platform, r: Row) {
   if ((r.customer?.currencyCode ?? r.account_currency ?? unit) !== unit)
     throw Error("Currency mismatch");
   return {
-    id: r.campaign?.id ?? r.dimensions?.campaign_id ?? r.campaign_id,
+    id:
+      r.campaign?.id ??
+      r.dimensions?.campaign_id ??
+      r.campaign_id ??
+      urnId(r.pivotValues?.[0]),
     currency: unit,
     spend: amount,
     clicks,
@@ -341,7 +430,7 @@ export async function report(p: Platform, d: Dates) {
 }
 export async function campaigns(p: Platform) {
   return (await rows(p, "campaigns")).map((r) => ({
-    id: r.campaign?.id ?? r.campaign_id ?? r.id,
+    id: String(r.campaign?.id ?? r.campaign_id ?? r.id),
     name: r.campaign?.name ?? r.campaign_name ?? r.name,
     status:
       r.campaign?.status ??
@@ -349,17 +438,25 @@ export async function campaigns(p: Platform) {
       r.configured_status ??
       r.status,
     delivery:
-      r.campaign?.servingStatus ?? r.secondary_status ?? r.effective_status,
+      r.campaign?.servingStatus ??
+      r.secondary_status ??
+      r.effective_status ??
+      r.servingStatuses?.join(", "),
     detail: r.delivery_status,
     budget:
       r.campaignBudget ??
-      (p === "reddit"
+      (p === "linkedin"
+        ? { daily: r.dailyBudget, total: r.totalBudget }
+        : p === "reddit"
         ? { goal: r.goal_type, micros: r.goal_value }
         : p === "meta"
           ? { dailyMinor: r.daily_budget, lifetimeMinor: r.lifetime_budget }
           : { mode: r.budget_mode, amount: r.budget }),
     resource: r.campaign?.campaignBudget,
-    currency: r.customer?.currencyCode,
+    currency:
+      r.customer?.currencyCode ??
+      r.dailyBudget?.currencyCode ??
+      r.totalBudget?.currencyCode,
   }));
 }
 export async function find(p: Platform, key: string) {
@@ -369,23 +466,36 @@ export async function find(p: Platform, key: string) {
 }
 export async function diagnose(p: Platform, key: string) {
   const campaign = await find(p, key);
-  const groups = (await rows(p, "groups"))
-    .filter((r) => (r.campaign?.id ?? r.campaign_id) === key)
+  // LinkedIn has no ad groups under a campaign: its ads (creatives) stand in.
+  const groups = (await rows(p, "groups", undefined, key))
+    .filter(
+      (r) =>
+        (r.campaign?.id ?? r.campaign_id ?? urnId(r.campaign)) === key,
+    )
     .map((r) => ({
-      id: r.adGroup?.id ?? r.adgroup_id ?? r.id,
+      id: String(r.adGroup?.id ?? r.adgroup_id ?? urnId(r.id) ?? r.id),
       status:
         r.adGroup?.status ??
         r.operation_status ??
         r.configured_status ??
-        r.status,
-      delivery: r.secondary_status ?? r.effective_status ?? r.delivery_status,
+        r.status ??
+        r.intendedStatus,
+      delivery:
+        r.secondary_status ??
+        r.effective_status ??
+        r.delivery_status ??
+        (r.isServing === true
+          ? "SERVING"
+          : r.servingHoldReasons?.join(", ")),
     }));
   const active = (x: string) => ["ACTIVE", "ENABLE", "ENABLED"].includes(x);
   const findings = [];
   if (!active(campaign.status)) findings.push("Campaign is not enabled");
   if (!groups.length)
     findings.push(
-      "No standard ad groups returned. Check campaign type and setup.",
+      p === "linkedin"
+        ? "No ads returned for this campaign. Add one in Campaign Manager."
+        : "No standard ad groups returned. Check campaign type and setup.",
     );
   else if (groups.every((g) => g.status && !active(g.status)))
     findings.push("No enabled ad groups");

@@ -22,7 +22,8 @@
     // Public ad platform settings (harkall.com). The secrets go in with
     // `wrangler secret put`: GOOGLE_CLIENT_SECRET,
     // META_APP_SECRET, TIKTOK_APP_ID, TIKTOK_APP_SECRET,
-    // REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET. Self-hosting? Use your own.
+    // REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, LINKEDIN_CLIENT_ID,
+    // LINKEDIN_CLIENT_SECRET. Self-hosting? Use your own.
     "GOOGLE_CLIENT_ID": "301220821898-l3ck4elnlui1c9h8vkqikg2jfm1t0o8n.apps.googleusercontent.com",
     "META_APP_ID": "5729353673956453",
     "REDDIT_USER_AGENT": "web:com.harkall.mcp:1.0 (+https://harkall.com)"

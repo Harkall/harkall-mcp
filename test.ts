@@ -40,16 +40,23 @@ const data = {
     dimensions: { campaign_id: "1" },
     metrics: { ...traffic, spend: "2.50" },
   },
+  linkedin: {
+    pivotValues: ["urn:li:sponsoredCampaign:1"],
+    ...traffic,
+    costInLocalCurrency: "2.5",
+  },
 };
 for (const p of platform.options) {
   test(p + " paused drafts and guardrails", () => {
-    const x = build({
-      platform: p,
-      action: "create",
-      name: "Test",
-      ...(p === "reddit" ? {} : { daily: 45 }),
-    });
-    assert.match(JSON.stringify(x.body), /PAUSED|DISABLE/);
+    const draft = () =>
+      build({
+        platform: p,
+        action: "create",
+        name: "Test",
+        ...(p === "reddit" ? {} : { daily: 45 }),
+      });
+    if (p === "linkedin") assert.throws(draft, /Campaign Manager/);
+    else assert.match(JSON.stringify(draft().body), /PAUSED|DISABLE/);
     assert.match(
       JSON.stringify(build({ platform: p, action: "pause", id: "1" })),
       /PAUSED|DISABLE/,
@@ -76,6 +83,7 @@ for (const p of platform.options) {
           meta: { data: [data.meta] },
           reddit: { data: { metrics: [data.reddit] } },
           tiktok: { code: 0, data: { list: [data.tiktok] } },
+          linkedin: { elements: [data.linkedin] },
         }[p],
       ),
     );
@@ -112,6 +120,44 @@ test("provider budget units", () => {
       { budget: { mode: "BUDGET_MODE_DAY" } },
     ).body?.budget,
     23.45,
+  );
+  const li = build(
+    { ...opts, platform: "linkedin" },
+    { budget: { daily: { amount: "5", currencyCode: "USD" } } },
+  );
+  assert.deepEqual(li.body, {
+    patch: {
+      $set: { dailyBudget: { amount: "23.45", currencyCode: "USD" } },
+    },
+  });
+  assert.equal(li.headers?.["X-RestLi-Method"], "PARTIAL_UPDATE");
+});
+test("LinkedIn Rest.li URLs, pages and empty update replies", async (t) => {
+  const urls: string[] = [];
+  const replies = [
+    { elements: [{ id: 1, name: "A", status: "ACTIVE" }], metadata: { nextPageToken: "x y" } },
+    { elements: [{ id: 2, name: "B", status: "PAUSED", dailyBudget: { amount: "5", currencyCode: "USD" } }], metadata: {} },
+  ];
+  t.mock.method(globalThis, "fetch", async (u: URL, init: RequestInit) => {
+    urls.push(String(u));
+    assert.equal((init.headers as Record<string, string>)["Linkedin-Version"], "202611");
+    return Response.json(replies.shift());
+  });
+  const { campaigns } = await import("./api.ts");
+  const list = await campaigns("linkedin");
+  assert.deepEqual(list.map((c) => c.id), ["1", "2"]);
+  assert.equal(list[1].currency, "USD");
+  assert.match(urls[0], /search=\(status:\(values:List\(ACTIVE,/);
+  assert.match(urls[1], /pageToken=x%20y$/);
+  const r = readPlan("linkedin", "report", undefined, { start: "2026-12-01", end: "2026-12-09" });
+  assert.equal(
+    new URL("https://api.linkedin.com/rest" + r.path).search,
+    "?q=analytics&pivot=CAMPAIGN&timeGranularity=ALL&dateRange=(start:(year:2026,month:12,day:1),end:(year:2026,month:12,day:9))&accounts=List(urn%3Ali%3AsponsoredAccount%3A123)&fields=impressions,clicks,costInLocalCurrency,pivotValues",
+  );
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  assert.deepEqual(
+    await request("linkedin", build({ platform: "linkedin", action: "pause", id: "2" })),
+    {},
   );
 });
 test("reject unsafe IDs and file paths", () => {

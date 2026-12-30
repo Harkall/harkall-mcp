@@ -2,7 +2,7 @@
 // exchange of its reply for tokens, and the list of ad accounts to pick from.
 // The operator's app credentials (one app per platform) come from settings;
 // nothing here is specific to one user until a connection is saved.
-import type { Platform } from "./api.ts";
+import { linkedinHeaders, type Platform } from "./api.ts";
 
 export type Ops = Record<string, string | undefined>;
 export type Account = {
@@ -350,6 +350,81 @@ export const providers: Record<Platform, Provider> = {
       TIKTOK_ACCOUNT: a.id,
       TIKTOK_CURRENCY: a.currency,
       TIKTOK_TOKEN: secret.token,
+    }),
+  },
+
+  linkedin: {
+    label: "LinkedIn",
+    needs: ["LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"],
+    authorizeUrl: (ops, redirect, state) =>
+      "https://www.linkedin.com/oauth/v2/authorization?" +
+      new URLSearchParams({
+        response_type: "code",
+        client_id: need(ops, "LINKEDIN_CLIENT_ID"),
+        redirect_uri: redirect,
+        state,
+        scope: "r_ads rw_ads r_ads_reporting",
+      })
+        .toString()
+        .replace(/\+/g, "%20"),
+    async exchange(ops, query, redirect) {
+      const t = await call(
+        "https://www.linkedin.com/oauth/v2/accessToken",
+        form({
+          grant_type: "authorization_code",
+          code: query.get("code") ?? "",
+          redirect_uri: redirect,
+          client_id: need(ops, "LINKEDIN_CLIENT_ID"),
+          client_secret: need(ops, "LINKEDIN_CLIENT_SECRET"),
+        }),
+        "LinkedIn sign-in",
+      );
+      if (!t.access_token) throw Error("LinkedIn sign-in failed");
+      // Access lasts 60 days. Only approved Marketing partners also get a
+      // refresh token (a year); without one the user reconnects.
+      const refresh = t.refresh_token ? String(t.refresh_token) : undefined;
+      const lasts = Number(
+        refresh ? t.refresh_token_expires_in : t.expires_in,
+      );
+      return {
+        secret: {
+          token: String(t.access_token),
+          ...(refresh ? { refresh } : {}),
+        },
+        expiresAt: lasts > 0 ? Date.now() + lasts * 1000 : undefined,
+      };
+    },
+    async accounts(ops, secret) {
+      const r = await call(
+        "https://api.linkedin.com/rest/adAccounts?q=search&pageSize=100",
+        {
+          headers: {
+            Authorization: "Bearer " + secret.token,
+            ...linkedinHeaders(ops.LINKEDIN_VERSION),
+          },
+        },
+        "Listing LinkedIn ad accounts",
+      );
+      return keep(
+        (r.elements ?? [])
+          .filter(
+            (a: Json) => !["REMOVED", "PENDING_DELETION"].includes(a.status),
+          )
+          .map((a: Json) => ({
+            id: a.id,
+            name: a.name,
+            currency: a.currency,
+          })),
+      );
+    },
+    settings: (ops, secret, a) => ({
+      LINKEDIN_ACCOUNT: a.id,
+      LINKEDIN_CURRENCY: a.currency,
+      LINKEDIN_TOKEN: secret.token,
+      LINKEDIN_REFRESH_TOKEN: secret.refresh,
+      LINKEDIN_CLIENT_ID: ops.LINKEDIN_CLIENT_ID,
+      LINKEDIN_CLIENT_SECRET: ops.LINKEDIN_CLIENT_SECRET,
+      LINKEDIN_VERSION: ops.LINKEDIN_VERSION,
     }),
   },
 
