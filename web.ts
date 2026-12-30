@@ -11,6 +11,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { platform, type Platform } from "./api.ts";
 import {
   available,
+  CallError,
   providers,
   type Account,
   type Ops,
@@ -371,9 +372,10 @@ async function startConnect(
       "This server isn't set up for that platform.",
     );
   const state = randomId();
+  const verifier = randomId(32);
   await env.OAUTH_KV.put(
     "connect:" + state,
-    JSON.stringify({ userId, p, back }),
+    JSON.stringify({ userId, p, back, verifier }),
     { expirationTtl: 600 },
   );
   return redirect(
@@ -381,6 +383,7 @@ async function startConnect(
       ops(env),
       base(env) + "/connections/callback/" + p,
       state,
+      verifier,
     ),
   );
 }
@@ -391,6 +394,7 @@ async function finishConnect(env: Env, userId: string, p: Platform, url: URL) {
     userId: string;
     p: Platform;
     back?: boolean;
+    verifier?: string;
   }>("connect:" + state, "json");
   if (!pending || pending.userId !== userId || pending.p !== p)
     return message("Connection expired", "Please start connecting again.");
@@ -406,6 +410,7 @@ async function finishConnect(env: Env, userId: string, p: Platform, url: URL) {
     ops(env),
     url.searchParams,
     base(env) + "/connections/callback/" + p,
+    pending.verifier,
   );
   const accounts = await provider.accounts(ops(env), secret);
   if (!accounts.length)
@@ -459,6 +464,87 @@ async function finishPick(request: Request, env: Env, userId: string) {
 
 // ---------------------------------------------------------------- tool settings
 
+type Saved = { secret: Secret; account: Account };
+const open = (env: Env, userId: string, r: Row) =>
+  unseal<Saved>(
+    ops(env).TOKEN_ENCRYPTION_KEY ?? "",
+    r.secret,
+    bind(userId, r.platform),
+  );
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+// Refreshes a connection's tokens if they're due and saves the new ones.
+// Answers undefined when the person has to reconnect; throws when the platform
+// can't be reached, so an outage isn't mistaken for a lost connection.
+// X refresh tokens work once. Another Worker or Durable Object may have just
+// spent this one, so if it's refused, look for the tokens the other one saved.
+async function refreshed(
+  env: Env,
+  userId: string,
+  r: Row,
+): Promise<Saved | undefined> {
+  const saved = await open(env, userId, r);
+  const refresh = providers[r.platform].refresh;
+  if (!refresh) return saved;
+  let updated;
+  try {
+    updated = await refresh(ops(env), saved.secret);
+  } catch (e) {
+    if (!(e instanceof CallError && e.status === 400)) {
+      // Refreshes start a few minutes early: the old token may still work.
+      if (Number(saved.secret.tokenExpiresAt) > Date.now()) return saved;
+      throw e;
+    }
+    for (let i = 0; i < 5; i++) {
+      if (i) await wait(300);
+      const now = (await connections(env, userId)).find(
+        (x) => x.platform === r.platform,
+      );
+      if (!now) return undefined;
+      if (now.secret !== r.secret)
+        return expired(now) ? undefined : open(env, userId, now);
+    }
+    // Nobody replaced it: show it as expired, and don't try it again.
+    await env.DB.prepare(
+      "UPDATE connections SET expires_at = ? WHERE user_id = ? AND platform = ? AND secret = ?",
+    )
+      .bind(1, userId, r.platform, r.secret)
+      .run();
+    return undefined;
+  }
+  if (!updated) return saved;
+  const next = { secret: updated.secret, account: saved.account };
+  // Only replace the tokens that were refreshed, never a newer connection.
+  await env.DB.prepare(
+    "UPDATE connections SET secret = ?, expires_at = ? WHERE user_id = ? AND platform = ? AND secret = ?",
+  )
+    .bind(
+      await seal(
+        ops(env).TOKEN_ENCRYPTION_KEY ?? "",
+        next,
+        bind(userId, r.platform),
+      ),
+      updated.expiresAt ?? null,
+      userId,
+      r.platform,
+      r.secret,
+    )
+    .run();
+  return next;
+}
+
+// Calls in the same Worker or Durable Object share one refresh.
+const refreshing = new Map<string, Promise<Saved | undefined>>();
+function shared(env: Env, userId: string, r: Row) {
+  const key = bind(userId, r.platform);
+  let inflight = refreshing.get(key);
+  if (!inflight) {
+    inflight = refreshed(env, userId, r).finally(() => refreshing.delete(key));
+    refreshing.set(key, inflight);
+  }
+  return inflight;
+}
+
 // Settings for one tool call: only this user's connections and limit, plus
 // the operator's app credentials that those connections need.
 export async function userSettings(
@@ -471,18 +557,28 @@ export async function userSettings(
     );
   const values: Record<string, string | undefined> = {};
   const stale = new Set<string>();
+  const unreachable = new Set<string>();
   for (const r of await connections(env, userId)) {
     if (expired(r)) {
       stale.add(r.platform);
       continue;
     }
-    const { secret, account } = await unseal<{
-      secret: Secret;
-      account: Account;
-    }>(ops(env).TOKEN_ENCRYPTION_KEY ?? "", r.secret, bind(userId, r.platform));
+    let saved: Saved | undefined;
+    if (providers[r.platform].refresh)
+      try {
+        saved = await shared(env, userId, r);
+      } catch {
+        unreachable.add(r.platform);
+        continue;
+      }
+    else saved = await open(env, userId, r);
+    if (!saved) {
+      stale.add(r.platform);
+      continue;
+    }
     Object.assign(
       values,
-      providers[r.platform].settings(ops(env), secret, account),
+      providers[r.platform].settings(ops(env), saved.secret, saved.account),
     );
   }
   const user = await env.DB.prepare(
@@ -502,6 +598,12 @@ export async function userSettings(
           " before creating campaigns or changing budgets."
         );
       const p = platform.safeParse(key.split("_")[0].toLowerCase());
+      if (p.success && unreachable.has(p.data))
+        return (
+          "Couldn't renew " +
+          providers[p.data].label +
+          "'s access just now. The connection is still saved; try again shortly."
+        );
       if (p.success)
         return stale.has(p.data)
           ? providers[p.data].label +

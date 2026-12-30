@@ -26,6 +26,7 @@ Object.assign(process.env, {
   GOOGLE_DEVELOPER_TOKEN: "dummy",
   REDDIT_USER_AGENT: "test",
   REDDIT_PROFILE: "profile",
+  X_FUNDING_INSTRUMENT: "lygyi",
 });
 const d = { start: "2026-01-01", end: "2026-01-02" };
 const traffic = { impressions: "20", clicks: "3" };
@@ -45,6 +46,18 @@ const data = {
     ...traffic,
     costInLocalCurrency: "2.5",
   },
+  x: {
+    id: "1",
+    id_data: [
+      {
+        metrics: {
+          impressions: [20],
+          clicks: [3],
+          billed_charge_local_micro: [2500000],
+        },
+      },
+    ],
+  },
 };
 for (const p of platform.options) {
   test(p + " paused drafts and guardrails", () => {
@@ -56,7 +69,10 @@ for (const p of platform.options) {
         ...(p === "reddit" ? {} : { daily: 45 }),
       });
     if (p === "linkedin") assert.throws(draft, /Campaign Manager/);
-    else assert.match(JSON.stringify(draft().body), /PAUSED|DISABLE/);
+    else {
+      const plan = draft();
+      assert.match(JSON.stringify(plan.body ?? plan.query), /PAUSED|DISABLE/);
+    }
     assert.match(
       JSON.stringify(build({ platform: p, action: "pause", id: "1" })),
       /PAUSED|DISABLE/,
@@ -76,15 +92,18 @@ for (const p of platform.options) {
     assert.equal(normalize(p, data[p]).spend, 2.5);
   });
   test(p + " mock performance", async (t) => {
-    t.mock.method(globalThis, "fetch", async () =>
+    t.mock.method(globalThis, "fetch", async (url: URL) =>
       Response.json(
-        {
-          google: { results: [data.google] },
-          meta: { data: [data.meta] },
-          reddit: { data: { metrics: [data.reddit] } },
-          tiktok: { code: 0, data: { list: [data.tiktok] } },
-          linkedin: { elements: [data.linkedin] },
-        }[p],
+        p === "x" && String(url).includes("/active_entities")
+          ? { data: [{ entity_id: "1", placements: ["ALL_ON_TWITTER"] }] }
+          : {
+              google: { results: [data.google] },
+              meta: { data: [data.meta] },
+              reddit: { data: { metrics: [data.reddit] } },
+              tiktok: { code: 0, data: { list: [data.tiktok] } },
+              linkedin: { elements: [data.linkedin] },
+              x: { data: [data.x] },
+            }[p],
       ),
     );
     const a = await report(p, d);
@@ -131,6 +150,13 @@ test("provider budget units", () => {
     },
   });
   assert.equal(li.headers?.["X-RestLi-Method"], "PARTIAL_UPDATE");
+  const xPlan = build(
+    { ...opts, platform: "x", id: "8wku2" },
+    { budget: { dailyMicros: 5000000 } },
+  );
+  assert.equal(xPlan.method, "PUT");
+  assert.equal(xPlan.path, "/accounts/123/campaigns/8wku2");
+  assert.equal(xPlan.query?.daily_budget_amount_local_micro, "23450000");
 });
 test("LinkedIn Rest.li URLs, pages and empty update replies", async (t) => {
   const urls: string[] = [];
@@ -159,6 +185,202 @@ test("LinkedIn Rest.li URLs, pages and empty update replies", async (t) => {
     await request("linkedin", build({ platform: "linkedin", action: "pause", id: "2" })),
     {},
   );
+});
+test("X Ads pagination, line items, chunked stats and error redaction", async (t) => {
+  const prevAccount = process.env.X_ACCOUNT;
+  const prevFunding = process.env.X_FUNDING_INSTRUMENT;
+  process.env.X_ACCOUNT = "18ce54d4x5t";
+  try {
+    const urls: string[] = [];
+    const pages: Record<string, unknown>[] = [
+      {
+        data: [
+          {
+            id: "8wku2",
+            name: "Launch",
+            entity_status: "ACTIVE",
+            effective_status: "ACTIVE",
+            daily_budget_amount_local_micro: 50000000,
+            currency: "USD",
+          },
+        ],
+        next_cursor: "c-next",
+      },
+      {
+        data: [
+          {
+            id: "hwtbm",
+            name: "Paused",
+            entity_status: "PAUSED",
+            reasons_not_servable: ["PAUSED_BY_ADVERTISER"],
+            currency: "USD",
+          },
+        ],
+        next_cursor: null,
+      },
+    ];
+    t.mock.method(globalThis, "fetch", async (u: URL) => {
+      urls.push(String(u));
+      if (String(u).includes("/line_items"))
+        return Response.json({
+          data: [{ id: "itttx", campaign_id: "8wku2", entity_status: "PAUSED" }],
+          next_cursor: null,
+        });
+      return Response.json(pages.shift());
+    });
+    const { campaigns } = await import("./api.ts");
+    const list = await campaigns("x");
+    assert.deepEqual(list.map((c) => c.id), ["8wku2", "hwtbm"]);
+    assert.equal(list[1].detail, "PAUSED_BY_ADVERTISER");
+    assert.match(urls[0], /\/12\/accounts\/18ce54d4x5t\/campaigns\?count=200$/);
+    assert.match(urls[1], /cursor=c-next/);
+
+    // Diagnose with alphanumeric campaign ID checks line_items.
+    pages.push({
+      data: [{ id: "8wku2", name: "Launch", entity_status: "ACTIVE", currency: "USD" }],
+      next_cursor: null,
+    });
+    const diag = await diagnose("x", "8wku2");
+    assert.deepEqual(diag.findings, ["No enabled ad groups"]);
+    assert.equal(diag.groups[0].id, "itttx");
+
+    // 10-day report splits into two <=7-day windows and sums null-safe metrics.
+    const statUrls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (u: URL) => {
+      const s = String(u);
+      statUrls.push(s);
+      if (s.includes("/active_entities"))
+        return Response.json({
+          data: [
+            {
+              entity_id: "8wku2",
+              placements: ["ALL_ON_TWITTER", "PUBLISHER_NETWORK"],
+            },
+          ],
+        });
+      return Response.json({
+        data: [
+          {
+            id: "8wku2",
+            id_data: [
+              {
+                metrics: s.includes("PUBLISHER_NETWORK")
+                  ? { impressions: [10], clicks: null, billed_charge_local_micro: [500000] }
+                  : { impressions: [20], clicks: [3], billed_charge_local_micro: [1000000] },
+              },
+            ],
+          },
+        ],
+      });
+    });
+    const perf = await report("x", { start: "2026-12-01", end: "2026-12-10" });
+    assert.equal(statUrls.length, 5); // 1 active_entities + 2 placements * 2 windows
+    assert.ok(statUrls.some((s) => s.includes("start_time=2026-12-01") && s.includes("end_time=2026-12-08")));
+    assert.ok(statUrls.some((s) => s.includes("start_time=2026-12-08") && s.includes("end_time=2026-12-11")));
+    assert.equal(perf.campaigns.length, 1);
+    assert.equal(perf.impressions, 60);
+    assert.equal(perf.clicks, 6);
+    assert.equal(perf.spend, 3);
+
+    // X error format surfaces code and redacts message.
+    t.mock.method(globalThis, "fetch", async () =>
+      Response.json(
+        { errors: [{ code: "INVALID_PARAMETER", message: "SECRET" }] },
+        { status: 400 },
+      ),
+    );
+    await assert.rejects(
+      request("x", { path: "/accounts/18ce54d4x5t/campaigns" }),
+      (e) => String(e).includes("INVALID_PARAMET") && !String(e).includes("SECRET"),
+    );
+
+    // Create without funding instrument and upload_creative give clear errors.
+    delete process.env.X_FUNDING_INSTRUMENT;
+    assert.throws(
+      () => build({ platform: "x", action: "create", name: "Test", daily: 10 }),
+      /funding instrument/i,
+    );
+    assert.throws(
+      () => build({ platform: "x", action: "upload", filename: "hero.png" }),
+      /X Ads Manager/,
+    );
+  } finally {
+    process.env.X_ACCOUNT = prevAccount;
+    process.env.X_FUNDING_INSTRUMENT = prevFunding;
+  }
+});
+test("X OAuth 2.0 PKCE, funding instruments and rotating refresh", async (t) => {
+  const { providers } = await import("./connect.ts");
+  const ops = { X_CLIENT_ID: "cid", X_CLIENT_SECRET: "csec" };
+  const verifier = "verifier-string-at-least-43-characters-long-12345";
+  const auth = new URL(
+    providers.x.authorizeUrl(ops, "https://mcp.harkall.com/connections/callback/x", "st1", verifier),
+  );
+  assert.equal(auth.origin + auth.pathname, "https://x.com/i/oauth2/authorize");
+  assert.equal(auth.searchParams.get("code_challenge_method"), "S256");
+  assert.equal(auth.searchParams.get("scope"), "ads.read ads.write offline.access");
+  assert.ok(auth.searchParams.get("code_challenge"));
+
+  t.mock.method(globalThis, "fetch", async (u: URL | string, init?: RequestInit) => {
+    const s = String(u);
+    if (s === "https://api.x.com/2/oauth2/token") {
+      const h = init?.headers as Record<string, string>;
+      assert.equal(h.Authorization, "Basic " + btoa("cid:csec"));
+      const body = String(init?.body ?? "");
+      if (body.includes("grant_type=authorization_code")) {
+        assert.match(body, /code_verifier=verifier-string/);
+        return Response.json({
+          access_token: "at1",
+          refresh_token: "rt1",
+          expires_in: 7200,
+        });
+      }
+      assert.match(body, /refresh_token=rt1/);
+      return Response.json({
+        access_token: "at2",
+        refresh_token: "rt2",
+        expires_in: 7200,
+      });
+    }
+    if (s.endsWith("/12/accounts?count=200"))
+      return Response.json({
+        data: [
+          { id: "18ce54d4x5t", name: "Main", deleted: false },
+          { id: "del1", name: "Old", deleted: true },
+        ],
+      });
+    if (s.includes("/funding_instruments"))
+      return Response.json({
+        data: [
+          { id: "fi1", currency: "USD", able_to_fund: true, deleted: false },
+        ],
+      });
+    throw Error("Unexpected URL: " + s);
+  });
+
+  const ex = await providers.x.exchange(
+    ops,
+    new URLSearchParams({ code: "code1" }),
+    "https://mcp.harkall.com/connections/callback/x",
+    verifier,
+  );
+  assert.equal(ex.secret.token, "at1");
+  assert.equal(ex.secret.refresh, "rt1");
+  assert.equal(ex.expiresAt, undefined);
+
+  const accts = await providers.x.accounts(ops, ex.secret);
+  assert.deepEqual(accts, [
+    { id: "18ce54d4x5t", name: "Main", currency: "USD", fundingInstrument: "fi1" },
+  ]);
+
+  // Fresh token skips refresh; expired token rotates refresh token.
+  assert.equal(await providers.x.refresh!(ops, ex.secret), undefined);
+  const rotated = await providers.x.refresh!(ops, {
+    ...ex.secret,
+    tokenExpiresAt: String(Date.now() - 1000),
+  });
+  assert.equal(rotated?.secret.token, "at2");
+  assert.equal(rotated?.secret.refresh, "rt2");
 });
 test("reject unsafe IDs and file paths", () => {
   assert.throws(() =>
@@ -252,7 +474,7 @@ test("real stdio client discovery and previews", async () => {
     await client.close();
   }
 });
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 test("upload previews omit file bytes and detect replacement", async () => {
@@ -364,4 +586,112 @@ test("per-user settings never fall back to server settings", () => {
   } finally {
     process.env.TIKTOK_ACCOUNT = "123";
   }
+});
+test("X refresh: shared across Workers, outages keep the connection", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+
+  // Two copies of the module stand in for two Workers with separate memory.
+  const copies = ["./web.ts?a", "./web.ts?b"];
+  const [a, b]: (typeof import("./web.ts"))[] = await Promise.all(
+    copies.map((path) => import(path)),
+  );
+  const key = Buffer.alloc(32, 7).toString("base64");
+  const unhandled: unknown[] = [];
+  const note = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", note);
+  t.after(() => process.off("unhandledRejection", note));
+
+  let valid = "rt0",
+    count = 0,
+    calls = 0,
+    status = 200;
+  t.mock.method(globalThis, "fetch", async (_: unknown, init?: RequestInit) => {
+    calls++;
+    const sent = new URLSearchParams(String(init?.body)).get("refresh_token");
+    await new Promise((done) => setTimeout(done, 20));
+    if (status !== 200) return Response.json({}, { status });
+    if (sent !== valid) return Response.json({}, { status: 400 });
+    valid = "rt" + ++count;
+    return Response.json({
+      access_token: "at" + count,
+      refresh_token: valid,
+      expires_in: 7200,
+    });
+  });
+  async function setup(tokenExpiresAt = 1, saveDelay = 0) {
+    [valid, count, calls, status] = ["rt0", 0, 0, 200];
+    const db = new DatabaseSync(":memory:");
+    for (const f of ["0001_connections", "0002_linkedin", "0003_x"])
+      db.exec(readFileSync("migrations/" + f + ".sql", "utf8"));
+    db.exec("INSERT INTO users (id, created_at) VALUES ('u1', 1)");
+    const secret = { token: "at0", refresh: "rt0", tokenExpiresAt: String(tokenExpiresAt) };
+    const account = { id: "acc1", name: "n", currency: "USD" };
+    db.prepare("INSERT INTO connections VALUES ('u1', 'x', 'acc1', 'n', 'USD', ?, NULL, 1)")
+      .run(await seal(key, { secret, account }, "u1:x"));
+    const env = {
+      TOKEN_ENCRYPTION_KEY: key,
+      PUBLIC_URL: "https://h.test",
+      X_CLIENT_ID: "c",
+      X_CLIENT_SECRET: "s",
+      DB: {
+        prepare: (q: string) => ({
+          bind: (...v: any[]) => ({
+            all: async () => ({ results: db.prepare(q).all(...v) }),
+            first: async () => db.prepare(q).get(...v) ?? null,
+            run: async () => {
+              await new Promise((done) => setTimeout(done, saveDelay));
+              return db.prepare(q).run(...v);
+            },
+          }),
+        }),
+      },
+    };
+    const row = () => db.prepare("SELECT secret, expires_at FROM connections").get()!;
+    return { env: env as any, db, row };
+  }
+  const token = (s: { values: Record<string, unknown> }) => s.values.X_TOKEN;
+
+  // Same Worker: one refresh. Two Workers: the loser picks up the saved token,
+  // even if the winner is slow to save it.
+  let { env, row, db } = await setup();
+  let got = await Promise.all([a.userSettings(env, "u1"), a.userSettings(env, "u1")]);
+  assert.deepEqual([...got.map(token), calls], ["at1", "at1", 1]);
+  ({ env, row } = await setup(1, 400));
+  got = await Promise.all([a.userSettings(env, "u1"), b.userSettings(env, "u1")]);
+  assert.deepEqual([...got.map(token), calls], ["at1", "at1", 2]);
+  assert.equal(row().expires_at, null);
+
+  // Outage: not reported as expired, and works again afterwards.
+  ({ env, row } = await setup());
+  status = 503;
+  let s = await a.userSettings(env, "u1");
+  assert.match(s.missing!("X_TOKEN"), /try again shortly/);
+  assert.equal(row().expires_at, null);
+  status = 200;
+  assert.equal(token(await a.userSettings(env, "u1")), "at1");
+
+  // Outage while the old token still has a few minutes left: keep using it.
+  ({ env } = await setup(Date.now() + 120000));
+  status = 503;
+  assert.equal(token(await a.userSettings(env, "u1")), "at0");
+
+  // Really refused: ask to reconnect, and don't ask X again.
+  ({ env, row } = await setup());
+  valid = "revoked";
+  s = await a.userSettings(env, "u1");
+  assert.match(s.missing!("X_TOKEN"), /expired. Reconnect/);
+  assert.equal(row().expires_at, 1);
+  await a.userSettings(env, "u1");
+  assert.equal(calls, 1);
+
+  // Reconnected during a refresh: the new connection isn't overwritten.
+  ({ env, row, db } = await setup());
+  const pending = a.userSettings(env, "u1");
+  await new Promise((done) => setTimeout(done, 10));
+  db.exec("UPDATE connections SET secret = 'reconnected'");
+  await pending;
+  assert.equal(row().secret, "reconnected");
+
+  await new Promise((done) => setTimeout(done, 10));
+  assert.deepEqual(unhandled, []);
 });

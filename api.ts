@@ -6,9 +6,11 @@ export const platform = z.enum([
   "reddit",
   "tiktok",
   "linkedin",
+  "x",
 ]);
 export type Platform = z.infer<typeof platform>;
-export const id = z.string().regex(/^\d{1,30}$/);
+const numericId = z.string().regex(/^\d{1,30}$/);
+export const id = z.string().regex(/^[a-zA-Z0-9]{1,30}$/);
 export type Row = Record<string, any>;
 export const date = z.string().date();
 export const range = { start: date, end: date };
@@ -24,12 +26,12 @@ export function required(key: string) {
 }
 export function account(p: Platform) {
   const v = required(p.toUpperCase() + "_ACCOUNT");
-  return p === "reddit"
-    ? z
-        .string()
-        .regex(/^[a-zA-Z0-9_-]+$/)
-        .parse(v)
-    : id.parse(v);
+  if (p === "reddit")
+    return z
+      .string()
+      .regex(/^[a-zA-Z0-9_-]+$/)
+      .parse(v);
+  return (p === "x" ? id : numericId).parse(v);
 }
 export function currency(p: Platform) {
   return z
@@ -63,6 +65,14 @@ export function root(p: Platform) {
       return "https://business-api.tiktok.com/open_api/v1.3";
     case "linkedin":
       return "https://api.linkedin.com/rest";
+    case "x":
+      return (
+        "https://ads-api.x.com/" +
+        z
+          .string()
+          .regex(/^\d+$/)
+          .parse(setting("X_VERSION") || "12")
+      );
   }
 }
 // LinkedIn wants a dated version on every call; each is supported a year.
@@ -83,9 +93,35 @@ const restliDate = (s: string) => {
 // The numeric ID at the end of a LinkedIn URN (urn:li:sponsoredCampaign:7).
 export const urnId = (x: unknown) =>
   typeof x === "string" ? x.split(":").pop() : undefined;
+const addDays = (iso: string, n: number) =>
+  new Date(Date.parse(iso) + n * 86400000).toISOString().slice(0, 10);
+// X synchronous analytics caps each request at 7 days; split longer ranges.
+function xWindows(d: Dates) {
+  const end = addDays(d.end, 1);
+  const windows: { start: string; end: string }[] = [];
+  for (let start = d.start; start < end; ) {
+    const next = addDays(start, 7);
+    const stop = next < end ? next : end;
+    windows.push({ start, end: stop });
+    start = stop;
+  }
+  return windows;
+}
+function xSum(v: unknown) {
+  if (v === null || v === undefined) return 0;
+  if (Array.isArray(v))
+    return v.reduce<number>((s, n) => s + (n == null ? 0 : Number(n)), 0);
+  return Number(v);
+}
+// Local stdio cache for X OAuth 2.0 tokens: X refresh tokens are single-use,
+// so keep the 2-hour access token and latest rotated refresh token in memory.
+const xTokens = new Map<
+  string,
+  { access: string; refresh: string; expiresAt: number }
+>();
 export type RequestPlan = {
   path: string;
-  method?: "POST" | "PATCH";
+  method?: "POST" | "PATCH" | "PUT";
   body?: Row;
   query?: Row;
   form?: FormData;
@@ -95,12 +131,45 @@ async function token(p: Platform) {
   const prefix = p.toUpperCase();
   if (p === "meta" || p === "tiktok" || !setting(prefix + "_REFRESH_TOKEN"))
     return required(prefix + "_TOKEN");
-  const client = required(prefix + "_CLIENT_ID"),
-    secret = required(prefix + "_CLIENT_SECRET");
+  const client = required(prefix + "_CLIENT_ID");
+  const initialRefresh = required(prefix + "_REFRESH_TOKEN");
+  if (p === "x") {
+    const cacheKey = client + ":" + (setting("X_ACCOUNT") ?? "") + ":" + initialRefresh;
+    const hit = xTokens.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now() + 60000) return hit.access;
+    const useRefresh = hit?.refresh ?? initialRefresh;
+    const secret = setting("X_CLIENT_SECRET");
+    const headers: Record<string, string> = {};
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: useRefresh,
+    });
+    if (secret)
+      headers.Authorization =
+        "Basic " + Buffer.from(client + ":" + secret).toString("base64");
+    else body.set("client_id", client);
+    const r = await fetch("https://api.x.com/2/oauth2/token", {
+      method: "POST",
+      headers,
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await r.json().catch(() => null)) as Row | null;
+    if (!r.ok || !data?.access_token) throw Error("x OAuth refresh failed");
+    const access = String(data.access_token);
+    xTokens.set(cacheKey, {
+      access,
+      refresh: data.refresh_token ? String(data.refresh_token) : useRefresh,
+      expiresAt: Date.now() + (Number(data.expires_in) || 7200) * 1000,
+    });
+    return access;
+  }
+  const secret = required(prefix + "_CLIENT_SECRET");
   const headers: Record<string, string> = {};
   const body = new URLSearchParams({
     grant_type: "refresh_token",
-    refresh_token: required(prefix + "_REFRESH_TOKEN"),
+    refresh_token: initialRefresh,
   });
   if (p !== "reddit") {
     body.set("client_id", client);
@@ -140,7 +209,7 @@ export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
     const token = setting("GOOGLE_DEVELOPER_TOKEN");
     if (token) headers["developer-token"] = token;
     const manager = setting("GOOGLE_MANAGER");
-    if (manager) headers["login-customer-id"] = id.parse(manager);
+    if (manager) headers["login-customer-id"] = numericId.parse(manager);
   }
   if (p === "reddit") headers["User-Agent"] = required("REDDIT_USER_AGENT");
   if (p === "linkedin")
@@ -170,10 +239,12 @@ export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
     !res.ok ||
     !obj ||
     obj.error ||
+    (Array.isArray(obj.errors) && obj.errors.length > 0) ||
     obj.partialFailureError ||
     (p === "tiktok" && obj.code !== 0)
   ) {
-    const code = obj?.error?.code ?? obj?.code ?? "unknown";
+    const code =
+      obj?.error?.code ?? obj?.errors?.[0]?.code ?? obj?.code ?? "unknown";
     throw Error(
       p +
         " HTTP " +
@@ -228,7 +299,7 @@ export function readPlan(
             "/creatives?q=criteria&pageSize=100" +
             (campaign
               ? "&campaigns=List(urn%3Ali%3AsponsoredCampaign%3A" +
-                id.parse(campaign) +
+                numericId.parse(campaign) +
                 ")"
               : "") +
             page,
@@ -242,6 +313,32 @@ export function readPlan(
           page,
       };
     }
+    case "x":
+      if (report)
+        return {
+          path: "/stats/accounts/" + a,
+          query: {
+            entity: "CAMPAIGN",
+            entity_ids: campaign ? id.parse(campaign) : undefined,
+            start_time: d!.start,
+            end_time: addDays(d!.end, 1),
+            granularity: "TOTAL",
+            metric_groups: "ENGAGEMENT,BILLING",
+            placement: "ALL_ON_TWITTER",
+          },
+        };
+      return {
+        path:
+          "/accounts/" +
+          a +
+          "/" +
+          (groups ? "line_items" : "campaigns"),
+        query: {
+          count: 200,
+          cursor,
+          ...(groups && campaign ? { campaign_ids: id.parse(campaign) } : {}),
+        },
+      };
     case "google":
       return gsearch(
         report
@@ -328,12 +425,103 @@ export function readPlan(
       };
   }
 }
+async function xReportRows(d: Dates): Promise<Row[]> {
+  checkDates(d);
+  const a = account("x");
+  // Ask X which campaigns had activity in the range (and on which placements),
+  // then query synchronous stats in <=7-day windows and batches of 20 IDs.
+  const active = await request("x", {
+    path: "/stats/accounts/" + a + "/active_entities",
+    query: {
+      entity: "CAMPAIGN",
+      start_time: d.start,
+      end_time: addDays(d.end, 1),
+    },
+  });
+  if (!Array.isArray(active.data)) throw Error("x unexpected response");
+  const byPlacement = new Map<string, Set<string>>();
+  for (const item of active.data) {
+    const cid = item?.entity_id;
+    if (typeof cid !== "string" || !cid) continue;
+    const placements: string[] =
+      Array.isArray(item.placements) && item.placements.length
+        ? item.placements.filter((x: unknown) => typeof x === "string" && x)
+        : ["ALL_ON_TWITTER"];
+    for (const pl of placements) {
+      let set = byPlacement.get(pl);
+      if (!set) {
+        set = new Set();
+        byPlacement.set(pl, set);
+      }
+      set.add(cid);
+    }
+  }
+  if (!byPlacement.size) return [];
+  const windows = xWindows(d);
+  const totals = new Map<
+    string,
+    { impressions: number; clicks: number; billed_charge_local_micro: number }
+  >();
+  let calls = 0;
+  for (const [placement, idsSet] of byPlacement) {
+    const ids = [...idsSet];
+    for (let i = 0; i < ids.length; i += 20) {
+      const batch = ids.slice(i, i + 20).join(",");
+      for (const w of windows) {
+        if (++calls > 100)
+          throw Error("Exceeded 100 pages. Refusing partial totals");
+        const r = await request("x", {
+          path: "/stats/accounts/" + a,
+          query: {
+            entity: "CAMPAIGN",
+            entity_ids: batch,
+            start_time: w.start,
+            end_time: w.end,
+            granularity: "TOTAL",
+            metric_groups: "ENGAGEMENT,BILLING",
+            placement,
+          },
+        });
+        if (!Array.isArray(r.data)) throw Error("x unexpected response");
+        for (const row of r.data) {
+          const cid = String(row.id);
+          const m = row.id_data?.[0]?.metrics ?? {};
+          const acc = totals.get(cid) ?? {
+            impressions: 0,
+            clicks: 0,
+            billed_charge_local_micro: 0,
+          };
+          acc.impressions += xSum(m.impressions);
+          acc.clicks += xSum(m.clicks);
+          acc.billed_charge_local_micro += xSum(m.billed_charge_local_micro);
+          totals.set(cid, acc);
+        }
+      }
+    }
+  }
+  return [...totals.entries()].map(([cid, m]) => ({
+    id: cid,
+    id_data: [
+      {
+        metrics: {
+          impressions: [m.impressions],
+          clicks: [m.clicks],
+          billed_charge_local_micro: [m.billed_charge_local_micro],
+        },
+      },
+    ],
+  }));
+}
 export async function rows(
   p: Platform,
   kind: "campaigns" | "groups" | "report",
   d?: Dates,
   campaign?: string,
 ) {
+  if (p === "x" && kind === "report") {
+    if (!d) throw Error("Dates required");
+    return xReportRows(d);
+  }
   const all: Row[] = [];
   let cursor: string | undefined, redditQuery: Row | undefined;
   for (let i = 0; i < 100; i++) {
@@ -363,32 +551,35 @@ export async function rows(
     cursor =
       p === "linkedin"
         ? r.metadata?.nextPageToken || undefined
-        : p === "google"
-        ? r.nextPageToken
-        : p === "meta"
-          ? r.paging?.next
-            ? r.paging?.cursors?.after
-            : undefined
-          : r.data.page_info?.total_page > i + 1
-            ? String(i + 2)
-            : undefined;
+        : p === "x"
+          ? r.next_cursor || undefined
+          : p === "google"
+            ? r.nextPageToken
+            : p === "meta"
+              ? r.paging?.next
+                ? r.paging?.cursors?.after
+                : undefined
+              : r.data.page_info?.total_page > i + 1
+                ? String(i + 2)
+                : undefined;
     if (!cursor) return all;
   }
   throw Error("Exceeded 100 pages. Refusing partial totals");
 }
 export function normalize(p: Platform, r: Row) {
-  const m = r.metrics ?? r;
+  const m = p === "x" ? (r.id_data?.[0]?.metrics ?? r.metrics ?? r) : (r.metrics ?? r);
   const amount =
-    Number(
-      p === "linkedin"
-        ? m.costInLocalCurrency
-        : p === "google"
-          ? m.costMicros
-          : m.spend,
-    ) /
-    (p === "google" || p === "reddit" ? 1e6 : 1);
-  const clicks = Number(m.clicks),
-    impressions = Number(m.impressions);
+    p === "x"
+      ? xSum(m.billed_charge_local_micro) / 1e6
+      : Number(
+          p === "linkedin"
+            ? m.costInLocalCurrency
+            : p === "google"
+              ? m.costMicros
+              : m.spend,
+        ) / (p === "google" || p === "reddit" ? 1e6 : 1);
+  const clicks = p === "x" ? xSum(m.clicks) : Number(m.clicks),
+    impressions = p === "x" ? xSum(m.impressions) : Number(m.impressions);
   if (![amount, clicks, impressions].every(Number.isFinite))
     throw Error("Unexpected metric format");
   const unit = currency(p);
@@ -399,7 +590,8 @@ export function normalize(p: Platform, r: Row) {
       r.campaign?.id ??
       r.dimensions?.campaign_id ??
       r.campaign_id ??
-      urnId(r.pivotValues?.[0]),
+      urnId(r.pivotValues?.[0]) ??
+      (p === "x" ? r.id : undefined),
     currency: unit,
     spend: amount,
     clicks,
@@ -436,27 +628,38 @@ export async function campaigns(p: Platform) {
       r.campaign?.status ??
       r.operation_status ??
       r.configured_status ??
+      r.entity_status ??
       r.status,
     delivery:
       r.campaign?.servingStatus ??
       r.secondary_status ??
       r.effective_status ??
       r.servingStatuses?.join(", "),
-    detail: r.delivery_status,
+    detail:
+      r.delivery_status ??
+      (Array.isArray(r.reasons_not_servable) && r.reasons_not_servable.length
+        ? r.reasons_not_servable.join(", ")
+        : undefined),
     budget:
       r.campaignBudget ??
       (p === "linkedin"
         ? { daily: r.dailyBudget, total: r.totalBudget }
-        : p === "reddit"
-        ? { goal: r.goal_type, micros: r.goal_value }
-        : p === "meta"
-          ? { dailyMinor: r.daily_budget, lifetimeMinor: r.lifetime_budget }
-          : { mode: r.budget_mode, amount: r.budget }),
+        : p === "x"
+          ? {
+              dailyMicros: r.daily_budget_amount_local_micro,
+              totalMicros: r.total_budget_amount_local_micro,
+            }
+          : p === "reddit"
+            ? { goal: r.goal_type, micros: r.goal_value }
+            : p === "meta"
+              ? { dailyMinor: r.daily_budget, lifetimeMinor: r.lifetime_budget }
+              : { mode: r.budget_mode, amount: r.budget }),
     resource: r.campaign?.campaignBudget,
     currency:
       r.customer?.currencyCode ??
       r.dailyBudget?.currencyCode ??
-      r.totalBudget?.currencyCode,
+      r.totalBudget?.currencyCode ??
+      r.currency,
   }));
 }
 export async function find(p: Platform, key: string) {
@@ -478,6 +681,7 @@ export async function diagnose(p: Platform, key: string) {
         r.adGroup?.status ??
         r.operation_status ??
         r.configured_status ??
+        r.entity_status ??
         r.status ??
         r.intendedStatus,
       delivery:
@@ -495,7 +699,9 @@ export async function diagnose(p: Platform, key: string) {
     findings.push(
       p === "linkedin"
         ? "No ads returned for this campaign. Add one in Campaign Manager."
-        : "No standard ad groups returned. Check campaign type and setup.",
+        : p === "x"
+          ? "No line items returned for this campaign. Add an ad group in X Ads Manager."
+          : "No standard ad groups returned. Check campaign type and setup.",
     );
   else if (groups.every((g) => g.status && !active(g.status)))
     findings.push("No enabled ad groups");
