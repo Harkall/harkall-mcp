@@ -197,6 +197,30 @@ async function token(p: Platform) {
   if (!r.ok || !data.access_token) throw Error(p + " OAuth refresh failed");
   return data.access_token as string;
 }
+// X says what it objected to: a code, the field and a message. Show those, but
+// never the value sent or the access token, and keep it short.
+function xErrors(errors: unknown, token: string) {
+  const text = (v: unknown, max: number) =>
+    typeof v === "string"
+      ? v
+          .replaceAll(token, "[hidden]")
+          .replace(/[\x00-\x1f\x7f]+/g, " ")
+          .trim()
+          .slice(0, max)
+      : "";
+  return (Array.isArray(errors) ? errors : [])
+    .slice(0, 3)
+    .map((e: Row | null) => {
+      const field = text(e?.parameter, 60),
+        said = [text(e?.message, 300), text(e?.details, 200)].filter(Boolean);
+      return (
+        (text(e?.code, 60) || "unknown") +
+        (field ? " (field: " + field + ")" : "") +
+        (said.length ? ": " + JSON.stringify(said.join(" / ")) : "")
+      );
+    })
+    .join("; ");
+}
 export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
   const auth = await token(p);
   const headers: Record<string, string> =
@@ -243,6 +267,15 @@ export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
     obj.partialFailureError ||
     (p === "tiktok" && obj.code !== 0)
   ) {
+    const said = p === "x" ? xErrors(obj?.errors, auth) : "";
+    if (said)
+      throw Error(
+        "x HTTP " +
+          res.status +
+          ". X said: " +
+          said +
+          ". Verify state before retrying writes.",
+      );
     const code =
       obj?.error?.code ?? obj?.errors?.[0]?.code ?? obj?.code ?? "unknown";
     throw Error(
