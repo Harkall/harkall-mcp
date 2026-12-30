@@ -43,6 +43,15 @@ export type Provider = {
 };
 
 type Json = Record<string, any>;
+// The platform's HTTP status, so callers can tell a refused token (400) from
+// an outage.
+export class CallError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 async function call(url: string, init: RequestInit = {}, what = "request") {
   const r = await fetch(url, {
     ...init,
@@ -51,8 +60,9 @@ async function call(url: string, init: RequestInit = {}, what = "request") {
   });
   const body = (await r.json().catch(() => null)) as Json | null;
   if (!r.ok || !body)
-    throw Error(
+    throw new CallError(
       what + " failed (HTTP " + r.status + "). Try connecting again.",
+      r.status,
     );
   return body;
 }

@@ -474,7 +474,7 @@ test("real stdio client discovery and previews", async () => {
     await client.close();
   }
 });
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 test("upload previews omit file bytes and detect replacement", async () => {
@@ -586,4 +586,112 @@ test("per-user settings never fall back to server settings", () => {
   } finally {
     process.env.TIKTOK_ACCOUNT = "123";
   }
+});
+test("X refresh: shared across Workers, outages keep the connection", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+
+  // Two copies of the module stand in for two Workers with separate memory.
+  const copies = ["./web.ts?a", "./web.ts?b"];
+  const [a, b]: (typeof import("./web.ts"))[] = await Promise.all(
+    copies.map((path) => import(path)),
+  );
+  const key = Buffer.alloc(32, 7).toString("base64");
+  const unhandled: unknown[] = [];
+  const note = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", note);
+  t.after(() => process.off("unhandledRejection", note));
+
+  let valid = "rt0",
+    count = 0,
+    calls = 0,
+    status = 200;
+  t.mock.method(globalThis, "fetch", async (_: unknown, init?: RequestInit) => {
+    calls++;
+    const sent = new URLSearchParams(String(init?.body)).get("refresh_token");
+    await new Promise((done) => setTimeout(done, 20));
+    if (status !== 200) return Response.json({}, { status });
+    if (sent !== valid) return Response.json({}, { status: 400 });
+    valid = "rt" + ++count;
+    return Response.json({
+      access_token: "at" + count,
+      refresh_token: valid,
+      expires_in: 7200,
+    });
+  });
+  async function setup(tokenExpiresAt = 1, saveDelay = 0) {
+    [valid, count, calls, status] = ["rt0", 0, 0, 200];
+    const db = new DatabaseSync(":memory:");
+    for (const f of ["0001_connections", "0002_linkedin", "0003_x"])
+      db.exec(readFileSync("migrations/" + f + ".sql", "utf8"));
+    db.exec("INSERT INTO users (id, created_at) VALUES ('u1', 1)");
+    const secret = { token: "at0", refresh: "rt0", tokenExpiresAt: String(tokenExpiresAt) };
+    const account = { id: "acc1", name: "n", currency: "USD" };
+    db.prepare("INSERT INTO connections VALUES ('u1', 'x', 'acc1', 'n', 'USD', ?, NULL, 1)")
+      .run(await seal(key, { secret, account }, "u1:x"));
+    const env = {
+      TOKEN_ENCRYPTION_KEY: key,
+      PUBLIC_URL: "https://h.test",
+      X_CLIENT_ID: "c",
+      X_CLIENT_SECRET: "s",
+      DB: {
+        prepare: (q: string) => ({
+          bind: (...v: any[]) => ({
+            all: async () => ({ results: db.prepare(q).all(...v) }),
+            first: async () => db.prepare(q).get(...v) ?? null,
+            run: async () => {
+              await new Promise((done) => setTimeout(done, saveDelay));
+              return db.prepare(q).run(...v);
+            },
+          }),
+        }),
+      },
+    };
+    const row = () => db.prepare("SELECT secret, expires_at FROM connections").get()!;
+    return { env: env as any, db, row };
+  }
+  const token = (s: { values: Record<string, unknown> }) => s.values.X_TOKEN;
+
+  // Same Worker: one refresh. Two Workers: the loser picks up the saved token,
+  // even if the winner is slow to save it.
+  let { env, row, db } = await setup();
+  let got = await Promise.all([a.userSettings(env, "u1"), a.userSettings(env, "u1")]);
+  assert.deepEqual([...got.map(token), calls], ["at1", "at1", 1]);
+  ({ env, row } = await setup(1, 400));
+  got = await Promise.all([a.userSettings(env, "u1"), b.userSettings(env, "u1")]);
+  assert.deepEqual([...got.map(token), calls], ["at1", "at1", 2]);
+  assert.equal(row().expires_at, null);
+
+  // Outage: not reported as expired, and works again afterwards.
+  ({ env, row } = await setup());
+  status = 503;
+  let s = await a.userSettings(env, "u1");
+  assert.match(s.missing!("X_TOKEN"), /try again shortly/);
+  assert.equal(row().expires_at, null);
+  status = 200;
+  assert.equal(token(await a.userSettings(env, "u1")), "at1");
+
+  // Outage while the old token still has a few minutes left: keep using it.
+  ({ env } = await setup(Date.now() + 120000));
+  status = 503;
+  assert.equal(token(await a.userSettings(env, "u1")), "at0");
+
+  // Really refused: ask to reconnect, and don't ask X again.
+  ({ env, row } = await setup());
+  valid = "revoked";
+  s = await a.userSettings(env, "u1");
+  assert.match(s.missing!("X_TOKEN"), /expired. Reconnect/);
+  assert.equal(row().expires_at, 1);
+  await a.userSettings(env, "u1");
+  assert.equal(calls, 1);
+
+  // Reconnected during a refresh: the new connection isn't overwritten.
+  ({ env, row, db } = await setup());
+  const pending = a.userSettings(env, "u1");
+  await new Promise((done) => setTimeout(done, 10));
+  db.exec("UPDATE connections SET secret = 'reconnected'");
+  await pending;
+  assert.equal(row().secret, "reconnected");
+
+  await new Promise((done) => setTimeout(done, 10));
+  assert.deepEqual(unhandled, []);
 });
