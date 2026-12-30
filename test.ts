@@ -282,16 +282,40 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
     assert.equal(perf.clicks, 6);
     assert.equal(perf.spend, 3);
 
-    // X error format surfaces code and redacts message.
+    // X errors show the code, field and message, but not the value or token.
     t.mock.method(globalThis, "fetch", async () =>
       Response.json(
-        { errors: [{ code: "INVALID_PARAMETER", message: "SECRET" }] },
+        {
+          errors: [
+            {
+              code: "INVALID_PARAMETER",
+              parameter: "start_time",
+              message: "Expected time,\ngot " + process.env.X_TOKEN,
+              details: "invalid date",
+              value: "SECRET",
+            },
+          ],
+          request: { params: { name: "SECRET" } },
+        },
         { status: 400 },
       ),
     );
     await assert.rejects(
       request("x", { path: "/accounts/18ce54d4x5t/campaigns" }),
-      (e) => String(e).includes("INVALID_PARAMET") && !String(e).includes("SECRET"),
+      (e) =>
+        String(e).includes(
+          'INVALID_PARAMETER (field: start_time): "Expected time, got [hidden] / invalid date"',
+        ) &&
+        !String(e).includes("SECRET") &&
+        !String(e).includes(process.env.X_TOKEN!),
+    );
+    // Errors in any other shape still give the plain message.
+    t.mock.method(globalThis, "fetch", async () =>
+      Response.json({ title: "SECRET" }, { status: 403 }),
+    );
+    await assert.rejects(
+      request("x", { path: "/accounts" }),
+      (e) => /x HTTP 403 API unknown/.test(String(e)) && !String(e).includes("SECRET"),
     );
 
     // Create without funding instrument and upload_creative give clear errors.
