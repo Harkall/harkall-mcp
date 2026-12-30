@@ -2,6 +2,7 @@
 // exchange of its reply for tokens, and the list of ad accounts to pick from.
 // The operator's app credentials (one app per platform) come from settings;
 // nothing here is specific to one user until a connection is saved.
+import { createHash } from "node:crypto";
 import { linkedinHeaders, type Platform } from "./api.ts";
 
 export type Ops = Record<string, string | undefined>;
@@ -11,18 +12,31 @@ export type Account = {
   currency: string;
   // Google only: the manager account the client account is reached through.
   manager?: string;
+  // X only: an active funding instrument, used when creating campaigns.
+  fundingInstrument?: string;
 };
 export type Secret = Record<string, string>;
 export type Provider = {
   label: string;
   // Operator settings this provider needs before users can connect it.
   needs: string[];
-  authorizeUrl(ops: Ops, redirect: string, state: string): string;
+  authorizeUrl(
+    ops: Ops,
+    redirect: string,
+    state: string,
+    verifier?: string,
+  ): string;
   exchange(
     ops: Ops,
     query: URLSearchParams,
     redirect: string,
+    verifier?: string,
   ): Promise<{ secret: Secret; expiresAt?: number }>;
+  // Optional: refreshes and returns updated secret to persist (e.g. X rotating refresh tokens).
+  refresh?(
+    ops: Ops,
+    secret: Secret,
+  ): Promise<{ secret: Secret; expiresAt?: number } | undefined>;
   accounts(ops: Ops, secret: Secret): Promise<Account[]>;
   // Settings the tools read (see api.ts) for a saved connection.
   settings(ops: Ops, secret: Secret, account: Account): Ops;
@@ -100,6 +114,21 @@ const redditToken = (ops: Ops, values: Record<string, string>) =>
   );
 
 const tiktokApi = "https://business-api.tiktok.com/open_api/v1.3";
+
+const xToken = (ops: Ops, values: Record<string, string>) =>
+  call(
+    "https://api.x.com/2/oauth2/token",
+    {
+      ...form(values),
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization:
+          "Basic " +
+          btoa(need(ops, "X_CLIENT_ID") + ":" + need(ops, "X_CLIENT_SECRET")),
+      },
+    },
+    "X sign-in",
+  );
 
 export const providers: Record<Platform, Provider> = {
   google: {
@@ -481,6 +510,123 @@ export const providers: Record<Platform, Provider> = {
       REDDIT_CLIENT_ID: ops.REDDIT_CLIENT_ID,
       REDDIT_CLIENT_SECRET: ops.REDDIT_CLIENT_SECRET,
       REDDIT_USER_AGENT: ops.REDDIT_USER_AGENT,
+    }),
+  },
+
+  x: {
+    label: "X (Twitter)",
+    needs: ["X_CLIENT_ID", "X_CLIENT_SECRET"],
+    authorizeUrl: (ops, redirect, state, verifier) => {
+      if (!verifier) throw Error("Missing PKCE verifier for X sign-in");
+      const challenge = createHash("sha256")
+        .update(verifier)
+        .digest("base64url");
+      return (
+        "https://x.com/i/oauth2/authorize?" +
+        new URLSearchParams({
+          response_type: "code",
+          client_id: need(ops, "X_CLIENT_ID"),
+          redirect_uri: redirect,
+          scope: "ads.read ads.write offline.access",
+          state,
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+        })
+          .toString()
+          .replace(/\+/g, "%20")
+      );
+    },
+    async exchange(ops, query, redirect, verifier) {
+      const t = await xToken(ops, {
+        grant_type: "authorization_code",
+        code: query.get("code") ?? "",
+        redirect_uri: redirect,
+        code_verifier: verifier ?? "",
+      });
+      if (!t.access_token) throw Error("X sign-in failed");
+      const expiresIn = Number(t.expires_in) || 7200;
+      const tokenExpiresAt = Date.now() + expiresIn * 1000;
+      const refresh = t.refresh_token ? String(t.refresh_token) : undefined;
+      return {
+        secret: {
+          token: String(t.access_token),
+          ...(refresh ? { refresh } : {}),
+          tokenExpiresAt: String(tokenExpiresAt),
+        },
+        expiresAt: refresh ? undefined : tokenExpiresAt,
+      };
+    },
+    async refresh(ops, secret) {
+      if (!secret.refresh) return undefined;
+      const exp = Number(secret.tokenExpiresAt);
+      if (secret.token && exp > Date.now() + 5 * 60 * 1000) return undefined;
+      const t = await xToken(ops, {
+        grant_type: "refresh_token",
+        refresh_token: secret.refresh,
+      });
+      if (!t.access_token) throw Error("X token refresh failed");
+      const expiresIn = Number(t.expires_in) || 7200;
+      const tokenExpiresAt = Date.now() + expiresIn * 1000;
+      const refresh = t.refresh_token
+        ? String(t.refresh_token)
+        : secret.refresh;
+      return {
+        secret: {
+          token: String(t.access_token),
+          refresh,
+          tokenExpiresAt: String(tokenExpiresAt),
+        },
+      };
+    },
+    async accounts(ops, secret) {
+      const apiBase = "https://ads-api.x.com/" + (ops.X_VERSION || "12");
+      const headers = { Authorization: "Bearer " + secret.token };
+      const list = await call(
+        apiBase + "/accounts?count=200",
+        { headers },
+        "Listing X ad accounts",
+      );
+      const found: Partial<Account>[] = [];
+      for (const a of (list.data ?? []).slice(0, 50)) {
+        const aid = String(a.id ?? "");
+        if (a.deleted || !/^[a-zA-Z0-9]{1,30}$/.test(aid)) continue;
+        // X stores currency on funding instruments rather than the account object.
+        const fis =
+          (
+            await call(
+              apiBase + "/accounts/" + aid + "/funding_instruments?count=200",
+              { headers },
+              "Listing X funding instruments",
+            ).catch(() => ({ data: [] }))
+          ).data ?? [];
+        const usable =
+          fis.find(
+            (f: Json) => !f.deleted && f.able_to_fund && currency(f.currency),
+          ) ??
+          fis.find((f: Json) => !f.deleted && currency(f.currency)) ??
+          fis.find((f: Json) => currency(f.currency));
+        if (!usable) continue;
+        const fid =
+          usable.able_to_fund &&
+          !usable.deleted &&
+          /^[a-zA-Z0-9]{1,30}$/.test(String(usable.id ?? ""))
+            ? String(usable.id)
+            : undefined;
+        found.push({
+          id: aid,
+          name: a.name,
+          currency: usable.currency,
+          ...(fid ? { fundingInstrument: fid } : {}),
+        });
+      }
+      return keep(found);
+    },
+    settings: (ops, secret, a) => ({
+      X_ACCOUNT: a.id,
+      X_CURRENCY: a.currency,
+      X_FUNDING_INSTRUMENT: a.fundingInstrument,
+      X_TOKEN: secret.token,
+      X_VERSION: ops.X_VERSION,
     }),
   },
 };

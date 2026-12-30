@@ -9,6 +9,7 @@ import {
   type Row,
   type RequestPlan,
 } from "./api.ts";
+import { setting } from "./context.ts";
 import { readFileSync, lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -61,6 +62,7 @@ function media(x: Extract<Change, { action: "upload" }>) {
   const p = x.platform;
   if (p === "linkedin")
     throw Error("Add LinkedIn ads and images in Campaign Manager.");
+  if (p === "x") throw Error("Add X ads and media in X Ads Manager.");
   const a = account(p),
     file = x.filename;
   const path = resolve(required("MEDIA_DIR"), file);
@@ -304,6 +306,37 @@ export function build(x: Change, c?: Row): RequestPlan {
                 }),
         },
       );
+    case "x": {
+      if (create) {
+        const funding = setting("X_FUNDING_INSTRUMENT");
+        if (!funding)
+          throw Error(
+            "No active X funding instrument configured. Add a payment method in X Ads Manager and reconnect, or set X_FUNDING_INSTRUMENT.",
+          );
+        return {
+          method: "POST",
+          path: "/accounts/" + a + "/campaigns",
+          query: {
+            funding_instrument_id: id.parse(funding),
+            name: label,
+            entity_status: "PAUSED",
+            budget_optimization: "LINE_ITEM",
+            daily_budget_amount_local_micro: String(micro),
+          },
+        };
+      }
+      if (budget && !(Number(c?.budget?.dailyMicros) > 0))
+        throw Error("Requires an existing X campaign daily budget");
+      return {
+        method: "PUT",
+        path: "/accounts/" + a + "/campaigns/" + key,
+        query: pause
+          ? { entity_status: "PAUSED" }
+          : budget
+            ? { daily_budget_amount_local_micro: String(micro) }
+            : { name: label },
+      };
+    }
   }
 }
 export async function prepare(input: unknown) {

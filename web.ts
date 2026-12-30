@@ -371,9 +371,10 @@ async function startConnect(
       "This server isn't set up for that platform.",
     );
   const state = randomId();
+  const verifier = randomId(32);
   await env.OAUTH_KV.put(
     "connect:" + state,
-    JSON.stringify({ userId, p, back }),
+    JSON.stringify({ userId, p, back, verifier }),
     { expirationTtl: 600 },
   );
   return redirect(
@@ -381,6 +382,7 @@ async function startConnect(
       ops(env),
       base(env) + "/connections/callback/" + p,
       state,
+      verifier,
     ),
   );
 }
@@ -391,6 +393,7 @@ async function finishConnect(env: Env, userId: string, p: Platform, url: URL) {
     userId: string;
     p: Platform;
     back?: boolean;
+    verifier?: string;
   }>("connect:" + state, "json");
   if (!pending || pending.userId !== userId || pending.p !== p)
     return message("Connection expired", "Please start connecting again.");
@@ -406,6 +409,7 @@ async function finishConnect(env: Env, userId: string, p: Platform, url: URL) {
     ops(env),
     url.searchParams,
     base(env) + "/connections/callback/" + p,
+    pending.verifier,
   );
   const accounts = await provider.accounts(ops(env), secret);
   if (!accounts.length)
@@ -459,6 +463,10 @@ async function finishPick(request: Request, env: Env, userId: string) {
 
 // ---------------------------------------------------------------- tool settings
 
+// Serializes token refreshes per user+platform inside a Worker/DO so
+// single-use refresh tokens (like X OAuth 2.0) are never spent twice.
+const refreshing = new Map<string, Promise<Secret>>();
+
 // Settings for one tool call: only this user's connections and limit, plus
 // the operator's app credentials that those connections need.
 export async function userSettings(
@@ -480,9 +488,42 @@ export async function userSettings(
       secret: Secret;
       account: Account;
     }>(ops(env).TOKEN_ENCRYPTION_KEY ?? "", r.secret, bind(userId, r.platform));
+    let current = secret;
+    const refresh = providers[r.platform].refresh;
+    if (refresh) {
+      const lockKey = bind(userId, r.platform);
+      let inflight = refreshing.get(lockKey);
+      if (!inflight) {
+        inflight = (async () => {
+          const updated = await refresh(ops(env), secret);
+          if (!updated) return secret;
+          const sealed = await seal(
+            ops(env).TOKEN_ENCRYPTION_KEY ?? "",
+            { secret: updated.secret, account },
+            lockKey,
+          );
+          await env.DB.prepare(
+            "UPDATE connections SET secret = ?, expires_at = ? WHERE user_id = ? AND platform = ?",
+          )
+            .bind(sealed, updated.expiresAt ?? null, userId, r.platform)
+            .run();
+          return updated.secret;
+        })();
+        refreshing.set(lockKey, inflight);
+        inflight.finally(() => {
+          if (refreshing.get(lockKey) === inflight) refreshing.delete(lockKey);
+        });
+      }
+      try {
+        current = await inflight;
+      } catch {
+        stale.add(r.platform);
+        continue;
+      }
+    }
     Object.assign(
       values,
-      providers[r.platform].settings(ops(env), secret, account),
+      providers[r.platform].settings(ops(env), current, account),
     );
   }
   const user = await env.DB.prepare(

@@ -35,6 +35,7 @@ const names: Record<Change["platform"], string> = {
   reddit: "Reddit",
   tiktok: "TikTok",
   linkedin: "LinkedIn",
+  x: "X (Twitter)",
 };
 const usd = (x: number) =>
   "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2 }) + " a day";

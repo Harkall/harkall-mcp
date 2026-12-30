@@ -71,7 +71,7 @@ export function registerTools(
   );
   tool(
     "diagnose_delivery_issues",
-    "Inspect campaign and standard ad group statuses (LinkedIn: the campaign's ads).",
+    "Inspect campaign and standard ad group statuses (LinkedIn: the campaign's ads; X: line items).",
     { platform, id },
     (x) => diagnose(x.platform, x.id),
   );
@@ -84,7 +84,7 @@ export function registerTools(
   tool(
     "compare_platforms",
     "Compare native currency totals separately. Returns errors per platform.",
-    { platforms: z.array(platform).min(2).max(5), ...range },
+    { platforms: z.array(platform).min(2).max(6), ...range },
     async (x) =>
       Promise.all(
         [...new Set(x.platforms)].map(async (p) => {
@@ -127,7 +127,7 @@ export function registerTools(
   );
   tool(
     "upload_creative",
-    "Google or Meta image, TikTok MP4 from MEDIA_DIR. Reddit Max requires public HTTPS url and name instead. Not for LinkedIn." +
+    "Google or Meta image, TikTok MP4 from MEDIA_DIR. Reddit Max requires public HTTPS url and name instead. Not for LinkedIn or X." +
       note,
     {
       platform,
