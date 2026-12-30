@@ -107,6 +107,8 @@ function xWindows(d: Dates) {
   }
   return windows;
 }
+const xEmpty = (v: unknown) =>
+  v == null || (Array.isArray(v) && v.every((n) => n == null));
 function xSum(v: unknown) {
   if (v === null || v === undefined) return 0;
   if (Array.isArray(v))
@@ -369,6 +371,8 @@ export function readPlan(
         query: {
           count: 200,
           cursor,
+          // Drafts, which Harkall creates, are left out by default.
+          with_draft: "true",
           ...(groups && campaign ? { campaign_ids: id.parse(campaign) } : {}),
         },
       };
@@ -461,88 +465,82 @@ export function readPlan(
 async function xReportRows(d: Dates): Promise<Row[]> {
   checkDates(d);
   const a = account("x");
-  // Ask X which campaigns had activity in the range (and on which placements),
-  // then query synchronous stats in <=7-day windows and batches of 20 IDs.
-  const active = await request("x", {
-    path: "/stats/accounts/" + a + "/active_entities",
-    query: {
-      entity: "CAMPAIGN",
-      start_time: d.start,
-      end_time: addDays(d.end, 1),
-    },
-  });
-  if (!Array.isArray(active.data)) throw Error("x unexpected response");
-  const byPlacement = new Map<string, Set<string>>();
-  for (const item of active.data) {
-    const cid = item?.entity_id;
-    if (typeof cid !== "string" || !cid) continue;
-    const placements: string[] =
-      Array.isArray(item.placements) && item.placements.length
-        ? item.placements.filter((x: unknown) => typeof x === "string" && x)
-        : ["ALL_ON_TWITTER"];
-    for (const pl of placements) {
-      let set = byPlacement.get(pl);
-      if (!set) {
-        set = new Set();
-        byPlacement.set(pl, set);
-      }
-      set.add(cid);
-    }
-  }
-  if (!byPlacement.size) return [];
-  const windows = xWindows(d);
-  const totals = new Map<
-    string,
-    { impressions: number; clicks: number; billed_charge_local_micro: number }
-  >();
+  type Metrics = {
+    impressions: number;
+    clicks: number;
+    billed_charge_local_micro: number;
+  };
+  const totals = new Map<string, Metrics>();
+  // Campaigns X calls active but returned no figures for. X has a known bug
+  // that does this for ad-group budgets, so an empty reply isn't a zero.
+  const missing = new Set<string>();
   let calls = 0;
-  for (const [placement, idsSet] of byPlacement) {
-    const ids = [...idsSet];
-    for (let i = 0; i < ids.length; i += 20) {
-      const batch = ids.slice(i, i + 20).join(",");
-      for (const w of windows) {
-        if (++calls > 100)
-          throw Error("Exceeded 100 pages. Refusing partial totals");
-        const r = await request("x", {
-          path: "/stats/accounts/" + a,
-          query: {
-            entity: "CAMPAIGN",
-            entity_ids: batch,
-            start_time: w.start,
-            end_time: w.end,
-            granularity: "TOTAL",
-            metric_groups: "ENGAGEMENT,BILLING",
-            placement,
-          },
+  const get = async (path: string, query: RequestPlan["query"]) => {
+    if (++calls > 100)
+      throw Error("Exceeded 100 pages. Refusing partial totals");
+    const r = await request("x", { path, query });
+    if (!Array.isArray(r.data)) throw Error("x unexpected response");
+    return r.data as Row[];
+  };
+  // Synchronous stats allow <=7 days and 20 IDs per call. Activity is checked
+  // for each window, so a gap in one week can't hide behind another.
+  for (const w of xWindows(d)) {
+    const byPlacement = new Map<string, Set<string>>();
+    for (const item of await get("/stats/accounts/" + a + "/active_entities", {
+      entity: "CAMPAIGN",
+      start_time: w.start,
+      end_time: w.end,
+    })) {
+      const cid = item?.entity_id;
+      if (typeof cid !== "string" || !cid) continue;
+      const placements: string[] =
+        Array.isArray(item.placements) && item.placements.length
+          ? item.placements.filter((x: unknown) => typeof x === "string" && x)
+          : ["ALL_ON_TWITTER"];
+      for (const pl of placements) {
+        const set = byPlacement.get(pl) ?? new Set<string>();
+        byPlacement.set(pl, set.add(cid));
+      }
+    }
+    for (const [placement, idsSet] of byPlacement) {
+      const ids = [...idsSet];
+      for (let i = 0; i < ids.length; i += 20) {
+        const batch = ids.slice(i, i + 20);
+        const data = await get("/stats/accounts/" + a, {
+          entity: "CAMPAIGN",
+          entity_ids: batch.join(","),
+          start_time: w.start,
+          end_time: w.end,
+          granularity: "TOTAL",
+          metric_groups: "ENGAGEMENT,BILLING",
+          placement,
         });
-        if (!Array.isArray(r.data)) throw Error("x unexpected response");
-        for (const row of r.data) {
-          const cid = String(row.id);
-          const m = row.id_data?.[0]?.metrics ?? {};
+        for (const cid of batch) {
+          const m = data.find((r) => String(r.id) === cid)?.id_data?.[0]
+            ?.metrics;
           const acc = totals.get(cid) ?? {
             impressions: 0,
             clicks: 0,
             billed_charge_local_micro: 0,
           };
-          acc.impressions += xSum(m.impressions);
-          acc.clicks += xSum(m.clicks);
-          acc.billed_charge_local_micro += xSum(m.billed_charge_local_micro);
+          if (
+            [m?.impressions, m?.clicks, m?.billed_charge_local_micro].every(
+              xEmpty,
+            )
+          )
+            missing.add(cid);
+          acc.impressions += xSum(m?.impressions);
+          acc.clicks += xSum(m?.clicks);
+          acc.billed_charge_local_micro += xSum(m?.billed_charge_local_micro);
           totals.set(cid, acc);
         }
       }
     }
   }
-  return [...totals.entries()].map(([cid, m]) => ({
+  return [...totals].map(([cid, metrics]) => ({
     id: cid,
-    id_data: [
-      {
-        metrics: {
-          impressions: [m.impressions],
-          clicks: [m.clicks],
-          billed_charge_local_micro: [m.billed_charge_local_micro],
-        },
-      },
-    ],
+    missing: missing.has(cid),
+    id_data: [{ metrics }],
   }));
 }
 export async function rows(
@@ -632,7 +630,29 @@ export function normalize(p: Platform, r: Row) {
   };
 }
 export async function report(p: Platform, d: Dates) {
-  const campaigns = (await rows(p, "report", d)).map((r) => normalize(p, r));
+  const data = await rows(p, "report", d);
+  const campaigns = data.map((r) => normalize(p, r));
+  const missing = data.filter((r) => r.missing).length;
+  if (missing)
+    return {
+      platform: p,
+      currency: currency(p),
+      ...d,
+      spend: null,
+      clicks: null,
+      impressions: null,
+      cpc: null,
+      ctrPercent: null,
+      warning:
+        "Incomplete: X lists " +
+        missing +
+        " campaign(s) as active in these dates but returned no figures for some or all of that time. This is not zero spend, so no totals are given. Check X Ads Manager for the real numbers.",
+      campaigns: campaigns.map((c, i) =>
+        data[i].missing
+          ? { ...c, spend: null, clicks: null, impressions: null }
+          : c,
+      ),
+    };
   const total = campaigns.reduce(
     (s, r) => ({
       spend: s.spend + r.spend,
