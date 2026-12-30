@@ -46,6 +46,14 @@ export function describe(preview: Preview) {
     c?.name ? 'campaign "' + c.name + '"' : "campaign " + key;
   switch (x.action) {
     case "create":
+      if (x.platform === "x")
+        return (
+          'Create a draft campaign "' +
+          x.name +
+          '" in ' +
+          where +
+          ", without a budget. It won't spend until you add an ad group with a budget and launch it in X Ads Manager."
+        );
       return (
         'Create a new paused campaign "' +
         x.name +

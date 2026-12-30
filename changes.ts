@@ -137,7 +137,12 @@ export function build(x: Change, c?: Row): RequestPlan {
     throw Error(
       "Omit daily for Reddit. Set the budget on the ad group in Ads Manager.",
     );
-  if (create && p !== "reddit" && !amount) throw Error("Daily budget required");
+  if (create && p === "x" && amount !== undefined)
+    throw Error(
+      "Omit daily for X. The campaign is created as a draft. Set the budget on its ad group in X Ads Manager.",
+    );
+  if (create && p !== "reddit" && p !== "x" && !amount)
+    throw Error("Daily budget required");
   if (amount !== undefined) {
     if (
       currency(p) !== "USD" ||
@@ -319,14 +324,19 @@ export function build(x: Change, c?: Row): RequestPlan {
           query: {
             funding_instrument_id: id.parse(funding),
             name: label,
-            entity_status: "PAUSED",
+            // X takes budgets on the ad group, not here. A draft doesn't need
+            // one yet.
+            entity_status: "DRAFT",
             budget_optimization: "LINE_ITEM",
-            daily_budget_amount_local_micro: String(micro),
           },
         };
       }
+      if (pause && c?.status === "DRAFT")
+        throw Error("This X campaign is a draft, so it isn't running.");
       if (budget && !(Number(c?.budget?.dailyMicros) > 0))
-        throw Error("Requires an existing X campaign daily budget");
+        throw Error(
+          "This X campaign has no daily budget of its own. Change the budget on its ad group in X Ads Manager.",
+        );
       return {
         method: "PUT",
         path: "/accounts/" + a + "/campaigns/" + key,

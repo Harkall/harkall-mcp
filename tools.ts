@@ -77,13 +77,13 @@ export function registerTools(
   );
   tool(
     "get_performance",
-    "Campaign spend in account currency, clicks and impressions. Inclusive YYYY-MM-DD, max 30 days.",
+    "Campaign spend in account currency, clicks and impressions. Inclusive YYYY-MM-DD, max 30 days. Null figures with a warning mean the platform did not return them: tell the user, never report them as zero.",
     { platform, ...range },
     (x) => report(x.platform, x),
   );
   tool(
     "compare_platforms",
-    "Compare native currency totals separately. Returns errors per platform.",
+    "Compare native currency totals separately. Returns errors per platform. Null totals with a warning are missing, not zero.",
     { platforms: z.array(platform).min(2).max(6), ...range },
     async (x) =>
       Promise.all(
@@ -101,7 +101,7 @@ export function registerTools(
     " Preview only: nothing changes yet. Tell the user the summary in plain words and ask if they want to go ahead. If they agree, call apply_change with the changeId. The changeId is internal: don't show it to the user.";
   tool(
     "create_campaign",
-    "Paused nonpolitical standard Search or traffic campaign shell. Daily USD required except Reddit where it must be omitted. Not for LinkedIn: create those in Campaign Manager." +
+    "Paused nonpolitical standard Search or traffic campaign shell. Daily USD required except Reddit and X where it must be omitted. X creates a draft without a budget. Not for LinkedIn: create those in Campaign Manager." +
       note,
     { platform, name, daily: daily.optional() },
     (x) => propose(store, { ...x, action: "create" }),

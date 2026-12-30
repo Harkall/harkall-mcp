@@ -66,12 +66,15 @@ for (const p of platform.options) {
         platform: p,
         action: "create",
         name: "Test",
-        ...(p === "reddit" ? {} : { daily: 45 }),
+        ...(p === "reddit" || p === "x" ? {} : { daily: 45 }),
       });
     if (p === "linkedin") assert.throws(draft, /Campaign Manager/);
     else {
       const plan = draft();
-      assert.match(JSON.stringify(plan.body ?? plan.query), /PAUSED|DISABLE/);
+      assert.match(
+        JSON.stringify(plan.body ?? plan.query),
+        p === "x" ? /DRAFT/ : /PAUSED|DISABLE/,
+      );
     }
     assert.match(
       JSON.stringify(build({ platform: p, action: "pause", id: "1" })),
@@ -232,7 +235,7 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
     const list = await campaigns("x");
     assert.deepEqual(list.map((c) => c.id), ["8wku2", "hwtbm"]);
     assert.equal(list[1].detail, "PAUSED_BY_ADVERTISER");
-    assert.match(urls[0], /\/12\/accounts\/18ce54d4x5t\/campaigns\?count=200$/);
+    assert.match(urls[0], /\/12\/accounts\/18ce54d4x5t\/campaigns\?count=200&with_draft=true$/);
     assert.match(urls[1], /cursor=c-next/);
 
     // Diagnose with alphanumeric campaign ID checks line_items.
@@ -274,7 +277,7 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
       });
     });
     const perf = await report("x", { start: "2026-12-01", end: "2026-12-10" });
-    assert.equal(statUrls.length, 5); // 1 active_entities + 2 placements * 2 windows
+    assert.equal(statUrls.length, 6); // 2 windows * (1 active_entities + 2 placements)
     assert.ok(statUrls.some((s) => s.includes("start_time=2026-12-01") && s.includes("end_time=2026-12-08")));
     assert.ok(statUrls.some((s) => s.includes("start_time=2026-12-08") && s.includes("end_time=2026-12-11")));
     assert.equal(perf.campaigns.length, 1);
@@ -321,7 +324,7 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
     // Create without funding instrument and upload_creative give clear errors.
     delete process.env.X_FUNDING_INSTRUMENT;
     assert.throws(
-      () => build({ platform: "x", action: "create", name: "Test", daily: 10 }),
+      () => build({ platform: "x", action: "create", name: "Test" }),
       /funding instrument/i,
     );
     assert.throws(
@@ -332,6 +335,68 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
     process.env.X_ACCOUNT = prevAccount;
     process.env.X_FUNDING_INSTRUMENT = prevFunding;
   }
+});
+test("X reports flag missing figures instead of showing zero", async (t) => {
+  const full = { impressions: [20], clicks: [3], billed_charge_local_micro: [1000000] };
+  const empty = { impressions: null, clicks: [null], billed_charge_local_micro: null };
+  // b is active in both weeks; `second` is what X returns for its second one.
+  const run = (second: object | undefined, bActive = true) => {
+    t.mock.method(globalThis, "fetch", async (u: URL) => {
+      const late = String(u).includes("start_time=2026-12-08");
+      const b = !late || bActive;
+      if (String(u).includes("/active_entities"))
+        return Response.json({
+          data: ["a", ...(b ? ["b"] : [])].map((entity_id) => ({
+            entity_id,
+            placements: ["ALL_ON_TWITTER"],
+          })),
+        });
+      const m = late ? second : full;
+      return Response.json({
+        data: [
+          { id: "a", id_data: [{ metrics: full }] },
+          ...(b && m ? [{ id: "b", id_data: [{ metrics: m }] }] : []),
+        ],
+      });
+    });
+    return report("x", { start: "2026-12-01", end: "2026-12-10" });
+  };
+  // Nulls, or no row at all, in just one week.
+  for (const second of [empty, undefined]) {
+    const r = await run(second);
+    assert.equal(r.spend, null);
+    assert.equal(r.clicks, null);
+    assert.match("warning" in r ? r.warning : "", /1 campaign.*not zero spend/);
+    assert.equal(r.campaigns.find((c) => c.id === "a")?.spend, 2);
+    assert.equal(r.campaigns.find((c) => c.id === "b")?.spend, null);
+  }
+  // Real zeros, and weeks when a campaign wasn't active, are not missing.
+  const zero = await run({ impressions: [0], clicks: [0], billed_charge_local_micro: [0] });
+  assert.equal(zero.spend, 3);
+  assert.ok(!("warning" in zero));
+  assert.equal((await run(undefined, false)).spend, 3);
+});
+test("X campaigns are created as drafts without a budget", async () => {
+  const create = { platform: "x", action: "create", name: "Test" } as const;
+  assert.deepEqual(build(create).query, {
+    funding_instrument_id: "lygyi",
+    name: "Test",
+    entity_status: "DRAFT",
+    budget_optimization: "LINE_ITEM",
+  });
+  assert.throws(() => build({ ...create, daily: 5 }), /Omit daily for X/);
+  assert.match(
+    (await propose(memoryStore(), create)).summary,
+    /^Create a draft campaign "Test" in X \(Twitter\) account 123, without a budget\./,
+  );
+  assert.throws(
+    () => build({ platform: "x", action: "pause", id: "1" }, { status: "DRAFT" }),
+    /isn't running/,
+  );
+  assert.throws(
+    () => build({ platform: "x", action: "budget", id: "1", daily: 5 }, { budget: {} }),
+    /on its ad group/,
+  );
 });
 test("X OAuth 2.0 PKCE, funding instruments and rotating refresh", async (t) => {
   const { providers } = await import("./connect.ts");
