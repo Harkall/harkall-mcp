@@ -5,9 +5,12 @@ import {
   required,
   platform,
   id,
+  active,
   find,
-  rows,
+  groupsOf,
+  groupStatus,
   type Row,
+  type Platform,
   type RequestPlan,
 } from "./api.ts";
 import { setting } from "./context.ts";
@@ -50,6 +53,7 @@ export const change = z.discriminatedUnion("action", [
     .strict(),
   z.object({ action: z.literal("rename"), platform, id, name }).strict(),
   z.object({ action: z.literal("pause"), platform, id }).strict(),
+  z.object({ action: z.literal("enable"), platform, id }).strict(),
   z.object({ action: z.literal("budget"), platform, id, daily }).strict(),
   z.object({ action: z.literal("upload"), platform, filename }).strict(),
 ]);
@@ -109,6 +113,71 @@ function media(x: Extract<Change, { action: "upload" }>) {
   }
   return { plan, summary: { file, sha256, bytes: stat.size } };
 }
+const ON: Record<Platform, string> = {
+  google: "ENABLED",
+  meta: "ACTIVE",
+  reddit: "ACTIVE",
+  tiktok: "ENABLE",
+  linkedin: "ACTIVE",
+  x: "ACTIVE",
+};
+// The daily budget, in the account's currency, on a campaign or ad group as
+// the platform returns it. Undefined if it has none, or a lifetime one.
+function dailyAmount(p: Platform, b: Row): number | undefined {
+  const n =
+    p === "google"
+      ? Number(b.amountMicros) / 1e6
+      : p === "meta"
+        ? Number(b.dailyMinor ?? b.daily_budget) / 100
+        : p === "linkedin"
+          ? Number(b.daily?.amount)
+          : p === "x"
+            ? Number(b.dailyMicros ?? b.daily_budget_amount_local_micro) / 1e6
+            : p === "reddit"
+              ? (b.goal ?? b.goal_type) === "DAILY_SPEND"
+                ? Number(b.micros ?? b.goal_value) / 1e6
+                : NaN
+              : (b.mode ?? b.budget_mode) === "BUDGET_MODE_DAY"
+                ? Number(b.amount ?? b.budget)
+                : NaN;
+  return n > 0 ? n : undefined;
+}
+// The most a campaign can spend a day once it's on: its own budget, or else
+// the budgets of the ad groups that would start with it.
+async function dailyTotal(p: Platform, c: Row): Promise<number> {
+  const own = dailyAmount(p, c.budget ?? {});
+  if (own) return own;
+  const unknown =
+    "Harkall can't tell this campaign's daily budget, so it won't turn it on. Turn it on in the platform's ads manager.";
+  // A lifetime budget on the campaign, or no ad group budgets to read.
+  if (
+    p === "google" ||
+    p === "linkedin" ||
+    Number(c.budget?.lifetimeMinor) > 0 ||
+    Number(c.budget?.totalMicros) > 0 ||
+    (p === "tiktok" && Number(c.budget?.amount) > 0)
+  )
+    throw Error(unknown);
+  const on = (await groupsOf(p, c.id)).filter((g) => active(groupStatus(g)));
+  if (!on.length)
+    throw Error(
+      "This campaign has no ad groups turned on, so it wouldn't show ads. Turn one on in the platform's ads manager first.",
+    );
+  const amounts = on.map((g) => dailyAmount(p, g));
+  if (amounts.some((n) => n === undefined)) throw Error(unknown);
+  return Math.round(amounts.reduce((s: number, n) => s + n!, 0) * 100) / 100;
+}
+function checkPaused(p: Platform, status: unknown) {
+  if (active(status)) throw Error("This campaign is already on.");
+  if (p === "x" && status === "DRAFT")
+    throw Error(
+      "This X campaign is a draft. Add an audience and an ad, and launch it in X Ads Manager.",
+    );
+  if (status !== "PAUSED" && status !== "DISABLE")
+    throw Error(
+      "Only a paused campaign can be turned on. This one is " + status + ".",
+    );
+}
 export function build(x: Change, c?: Row): RequestPlan {
   const p = x.platform,
     a = account(p);
@@ -129,7 +198,13 @@ export function build(x: Change, c?: Row): RequestPlan {
   if (x.action === "upload") return media(x).plan;
   const create = x.action === "create",
     key = create ? "" : x.id;
-  const amount = "daily" in x ? x.daily : undefined;
+  const enable = x.action === "enable";
+  if (enable) {
+    checkPaused(p, c?.status);
+    if (!(c?.dailyTotal > 0)) throw Error("Daily budget unknown");
+  }
+  // Turning a campaign on spends its budget, so the same limit applies.
+  const amount = enable ? c!.dailyTotal : "daily" in x ? x.daily : undefined;
   if (create && p === "linkedin")
     throw Error(
       "Create LinkedIn campaigns in Campaign Manager: they need a campaign group, targeting and bidding. Harkall can then rename, pause and change budgets.",
@@ -144,13 +219,23 @@ export function build(x: Change, c?: Row): RequestPlan {
       currency(p) !== "USD" ||
       amount > daily.parse(Number(required("MAX_DAILY_USD")))
     )
-      throw Error("Only USD within MAX_DAILY_USD is supported");
+      throw Error(
+        enable && currency(p) === "USD"
+          ? "This campaign's budget is $" +
+              amount +
+              " a day, over your daily budget limit of $" +
+              required("MAX_DAILY_USD") +
+              " (MAX_DAILY_USD). Lower its budget or raise the limit first."
+          : "Only USD within MAX_DAILY_USD is supported",
+      );
     if (c?.currency && c.currency !== "USD")
       throw Error("Account currency mismatch");
   }
   const cents = Math.round((amount ?? 0) * 100),
     micro = cents * 10000;
   const pause = x.action === "pause",
+    // Pausing and turning on only differ in the status sent.
+    status = enable ? ON[p] : pause ? (p === "tiktok" ? "DISABLE" : "PAUSED") : undefined,
     budget = x.action === "budget",
     label = "name" in x ? x.name : undefined;
   switch (p) {
@@ -215,9 +300,9 @@ export function build(x: Change, c?: Row): RequestPlan {
           {
             update: {
               resourceName,
-              ...(pause ? { status: "PAUSED" } : { name: label }),
+              ...(status ? { status } : { name: label }),
             },
-            updateMask: pause ? "status" : "name",
+            updateMask: status ? "status" : "name",
           },
         ],
       });
@@ -236,8 +321,8 @@ export function build(x: Change, c?: Row): RequestPlan {
               daily_budget: cents,
               bid_strategy: "LOWEST_COST_WITHOUT_CAP",
             }
-          : pause
-            ? { status: "PAUSED" }
+          : status
+            ? { status }
             : budget
               ? { daily_budget: cents }
               : { name: label },
@@ -251,8 +336,8 @@ export function build(x: Change, c?: Row): RequestPlan {
         body: {
           data: create
             ? { name: label, objective: "CLICKS", configured_status: "PAUSED" }
-            : pause
-              ? { configured_status: "PAUSED" }
+            : status
+              ? { configured_status: status }
               : budget
                 ? { goal_value: micro }
                 : { name: label },
@@ -267,8 +352,8 @@ export function build(x: Change, c?: Row): RequestPlan {
         headers: { "X-RestLi-Method": "PARTIAL_UPDATE" },
         body: {
           patch: {
-            $set: pause
-              ? { status: "PAUSED" }
+            $set: status
+              ? { status }
               : budget
                 ? {
                     dailyBudget: {
@@ -284,15 +369,15 @@ export function build(x: Change, c?: Row): RequestPlan {
       if (budget && c?.budget?.mode !== "BUDGET_MODE_DAY")
         throw Error("Requires TikTok daily budget");
       return post(
-        pause
+        status
           ? "/campaign/status/update/"
           : create
             ? "/campaign/create/"
             : "/campaign/update/",
         {
           advertiser_id: a,
-          ...(pause
-            ? { campaign_ids: [key], operation_status: "DISABLE" }
+          ...(status
+            ? { campaign_ids: [key], operation_status: status }
             : create
               ? {
                   campaign_name: label,
@@ -356,8 +441,8 @@ export function build(x: Change, c?: Row): RequestPlan {
         path: "",
         tool: "update_campaign",
         args: { account_id: a, campaign_id: key },
-        query: pause
-          ? { entity_status: "PAUSED" }
+        query: status
+          ? { entity_status: status }
           : budget
             ? { daily_budget_amount_local_micro: micro }
             : { name: label },
@@ -377,9 +462,11 @@ export async function prepare(input: unknown) {
     before?.status === "DRAFT" &&
     !before.budget?.dailyMicros
   )
-    before.adGroups = (await rows(p, "groups", undefined, x.id)).filter(
-      (r) => r.campaign_id === x.id,
-    ).length;
+    before.adGroups = (await groupsOf(p, x.id)).length;
+  if (x.action === "enable" && before) {
+    checkPaused(p, before.status);
+    before.dailyTotal = await dailyTotal(p, before);
+  }
   const { plan, summary } =
     x.action === "upload"
       ? media(x)

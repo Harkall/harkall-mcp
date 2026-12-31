@@ -84,6 +84,16 @@ export function describe(preview: Preview) {
         where +
         ". It will stop showing ads."
       );
+    case "enable":
+      return (
+        "Turn on " +
+        campaign(preview.before, x.id) +
+        " in " +
+        where +
+        ". It can start spending right away, with a budget of " +
+        usd(preview.before?.dailyTotal) +
+        "."
+      );
     case "budget":
       if (preview.before?.adGroups === 0)
         return (

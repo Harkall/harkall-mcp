@@ -445,8 +445,8 @@ export function readPlan(
               }
             : {
                 fields:
-                  "id,name,status,effective_status," +
-                  (groups ? "campaign_id" : "daily_budget,lifetime_budget"),
+                  "id,name,status,effective_status,daily_budget,lifetime_budget" +
+                  (groups ? ",campaign_id" : ""),
               }),
         },
       };
@@ -762,23 +762,26 @@ export async function find(p: Platform, key: string) {
   if (!c) throw Error("Campaign missing from configured account");
   return c;
 }
+export const active = (x: unknown) =>
+  ["ACTIVE", "ENABLE", "ENABLED"].includes(String(x));
+// A campaign's ad groups (LinkedIn: its ads), as the platform returns them.
+export const groupsOf = async (p: Platform, key: string) =>
+  (await rows(p, "groups", undefined, key)).filter(
+    (r) => (r.campaign?.id ?? r.campaign_id ?? urnId(r.campaign)) === key,
+  );
+export const groupStatus = (r: Row) =>
+  r.adGroup?.status ??
+  r.operation_status ??
+  r.configured_status ??
+  r.entity_status ??
+  r.status ??
+  r.intendedStatus;
 export async function diagnose(p: Platform, key: string) {
   const campaign = await find(p, key);
   // LinkedIn has no ad groups under a campaign: its ads (creatives) stand in.
-  const groups = (await rows(p, "groups", undefined, key))
-    .filter(
-      (r) =>
-        (r.campaign?.id ?? r.campaign_id ?? urnId(r.campaign)) === key,
-    )
-    .map((r) => ({
+  const groups = (await groupsOf(p, key)).map((r) => ({
       id: String(r.adGroup?.id ?? r.adgroup_id ?? urnId(r.id) ?? r.id),
-      status:
-        r.adGroup?.status ??
-        r.operation_status ??
-        r.configured_status ??
-        r.entity_status ??
-        r.status ??
-        r.intendedStatus,
+      status: groupStatus(r),
       delivery:
         r.secondary_status ??
         r.effective_status ??
@@ -787,7 +790,6 @@ export async function diagnose(p: Platform, key: string) {
           ? "SERVING"
           : r.servingHoldReasons?.join(", ")),
     }));
-  const active = (x: string) => ["ACTIVE", "ENABLE", "ENABLED"].includes(x);
   const findings = [];
   if (!active(campaign.status)) findings.push("Campaign is not enabled");
   if (!groups.length)

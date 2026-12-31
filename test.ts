@@ -441,6 +441,62 @@ test("X reports flag missing figures instead of showing zero", async (t) => {
   assert.ok(!("warning" in zero));
   assert.equal((await run(undefined, false)).spend, 3);
 });
+test("turns paused campaigns on, within the daily limit", async (t) => {
+  const on = (platform: string, c: object) =>
+    build(
+      { platform, action: "enable", id: "7" } as Parameters<typeof build>[0],
+      { status: "PAUSED", dailyTotal: 5, ...c },
+    );
+  const sent: Record<string, unknown> = {
+    google: { status: "ENABLED" },
+    meta: { status: "ACTIVE" },
+    reddit: { configured_status: "ACTIVE" },
+    linkedin: { status: "ACTIVE" },
+    tiktok: { operation_status: "ENABLE" },
+    x: { entity_status: "ACTIVE" },
+  };
+  for (const [p, status] of Object.entries(sent)) {
+    const plan = on(p, {});
+    assert.ok(JSON.stringify(plan.body ?? plan.query).includes(JSON.stringify(status).slice(1, -1)), p);
+    assert.throws(() => on(p, { status: "ARCHIVED" }), /Only a paused campaign/);
+    assert.throws(() => on(p, { status: "ACTIVE" }), /already on/);
+    assert.throws(() => on(p, { dailyTotal: 101 }), /over your daily budget limit of \$100/);
+    assert.throws(() => on(p, { dailyTotal: undefined }), /unknown/);
+  }
+  assert.throws(() => on("x", { status: "DRAFT" }), /draft/);
+
+  // Where the budget is on the ad groups, those that are on are added up.
+  const { prepare } = await import("./changes.ts");
+  const { describe } = await import("./approval.ts");
+  let campaign: object = {}, groups: object[] = [];
+  t.mock.method(globalThis, "fetch", viaMcp(async (u: URL) => {
+    const list = /adsets|adgroup|ad_groups|line_items/.test(String(u)) ? groups : [campaign];
+    return Response.json(
+      String(u).includes("tiktok") ? { code: 0, data: { list } } : { data: list },
+    );
+  }));
+  const daily = async (platform: string, c: object, g: object[]) => {
+    campaign = { id: "7", campaign_id: "7", name: "Test", ...c };
+    groups = g.map((x) => ({ campaign_id: "7", ...x }));
+    return (await prepare({ platform, action: "enable", id: "7" })).preview;
+  };
+  const cases: [string, object, object, object, object][] = [
+    ["x", { entity_status: "PAUSED" }, { entity_status: "ACTIVE", daily_budget_amount_local_micro: 5_250_000 }, { entity_status: "PAUSED", daily_budget_amount_local_micro: 900_000_000 }, { entity_status: "ACTIVE", total_budget_amount_local_micro: 5_000_000 }],
+    ["meta", { status: "PAUSED" }, { status: "ACTIVE", daily_budget: "525" }, { status: "PAUSED", daily_budget: "90000" }, { status: "ACTIVE", lifetime_budget: "500" }],
+    ["reddit", { configured_status: "PAUSED" }, { configured_status: "ACTIVE", goal_type: "DAILY_SPEND", goal_value: 5_250_000 }, { configured_status: "PAUSED", goal_type: "DAILY_SPEND", goal_value: 900_000_000 }, { configured_status: "ACTIVE", goal_type: "LIFETIME_SPEND", goal_value: 5_000_000 }],
+    ["tiktok", { operation_status: "DISABLE", budget_mode: "BUDGET_MODE_INFINITE", budget: 0 }, { operation_status: "ENABLE", budget_mode: "BUDGET_MODE_DAY", budget: 5.25 }, { operation_status: "DISABLE", budget_mode: "BUDGET_MODE_DAY", budget: 900 }, { operation_status: "ENABLE", budget_mode: "BUDGET_MODE_TOTAL", budget: 5 }],
+  ];
+  for (const [p, c, active, paused, lifetime] of cases) {
+    const preview = await daily(p, c, [active, active, paused]);
+    assert.equal(preview.before?.dailyTotal, 10.5, p);
+    assert.match(describe(preview), /^Turn on campaign "Test" in .* It can start spending right away, with a budget of \$10\.50 a day\.$/);
+    await assert.rejects(daily(p, c, [active, lifetime]), /can't tell/, p);
+    await assert.rejects(daily(p, c, [paused]), /no ad groups turned on/, p);
+  }
+  // A budget on the campaign itself counts instead; a lifetime one is refused.
+  assert.equal((await daily("meta", { status: "PAUSED", daily_budget: "700" }, [])).before?.dailyTotal, 7);
+  await assert.rejects(daily("meta", { status: "PAUSED", lifetime_budget: "700" }, []), /can't tell/);
+});
 test("X reads fall back to REST, changes don't", async (t) => {
   const warn = t.mock.method(console, "warn", () => {});
   const rest: string[] = [];
@@ -679,7 +735,7 @@ test("real stdio client discovery and previews", async () => {
     }),
   );
   try {
-    assert.equal((await client.listTools()).tools.length, 10);
+    assert.equal((await client.listTools()).tools.length, 11);
     const r = await client.callTool({
       name: "create_campaign",
       arguments: { platform: "reddit", name: "Smoke" },
