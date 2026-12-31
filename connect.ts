@@ -4,6 +4,7 @@
 // nothing here is specific to one user until a connection is saved.
 import { createHash } from "node:crypto";
 import { linkedinHeaders, type Platform } from "./api.ts";
+import { callX, warnFallback } from "./x-mcp.ts";
 
 export type Ops = Record<string, string | undefined>;
 export type Account = {
@@ -591,24 +592,35 @@ export const providers: Record<Platform, Provider> = {
     async accounts(ops, secret) {
       const apiBase = "https://ads-api.x.com/" + (ops.X_VERSION || "12");
       const headers = { Authorization: "Bearer " + secret.token };
-      const list = await call(
-        apiBase + "/accounts?count=200",
-        { headers },
-        "Listing X ad accounts",
-      );
+      // X's MCP server first, then REST (see x-mcp.ts).
+      const list = async (
+        tool: string,
+        args: Json,
+        path: string,
+        doing: string,
+      ): Promise<Json[]> => {
+        const r = await callX(secret.token, tool, args);
+        const data = (r.reply as Json | undefined)?.data;
+        if (r.ok && Array.isArray(data)) return data;
+        warnFallback(secret.token, tool, r.text);
+        return (
+          (await call(apiBase + path + "?count=200", { headers }, doing)).data ??
+          []
+        );
+      };
       const found: Partial<Account>[] = [];
-      for (const a of (list.data ?? []).slice(0, 50)) {
+      for (const a of (
+        await list("list_ads_accounts", {}, "/accounts", "Listing X ad accounts")
+      ).slice(0, 50)) {
         const aid = String(a.id ?? "");
         if (a.deleted || !/^[a-zA-Z0-9]{1,30}$/.test(aid)) continue;
         // X stores currency on funding instruments rather than the account object.
-        const fis =
-          (
-            await call(
-              apiBase + "/accounts/" + aid + "/funding_instruments?count=200",
-              { headers },
-              "Listing X funding instruments",
-            ).catch(() => ({ data: [] }))
-          ).data ?? [];
+        const fis = await list(
+          "list_funding_instruments",
+          { account_id: aid },
+          "/accounts/" + aid + "/funding_instruments",
+          "Listing X funding instruments",
+        ).catch((): Json[] => []);
         const usable =
           fis.find(
             (f: Json) => !f.deleted && f.able_to_fund && currency(f.currency),

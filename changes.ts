@@ -334,14 +334,13 @@ export function build(x: Change, c?: Row): RequestPlan {
             "No active X funding instrument configured. Add a payment method in X Ads Manager and reconnect, or set X_FUNDING_INSTRUMENT.",
           );
         return {
-          method: "POST",
-          path: "/accounts/" + a + "/campaigns",
+          path: "",
+          tool: "create_campaign",
+          // Always a draft. X takes budgets on the ad group, not here.
           query: {
+            account_id: a,
             funding_instrument_id: id.parse(funding),
             name: label,
-            // X takes budgets on the ad group (line item), not here.
-            entity_status: "DRAFT",
-            budget_optimization: "LINE_ITEM",
           },
           then: (first) => adGroup(first.data?.id, label),
         };
@@ -354,12 +353,13 @@ export function build(x: Change, c?: Row): RequestPlan {
           "This X campaign has no daily budget of its own. Change the budget on its ad group in X Ads Manager.",
         );
       return {
-        method: "PUT",
-        path: "/accounts/" + a + "/campaigns/" + key,
+        path: "",
+        tool: "update_campaign",
+        args: { account_id: a, campaign_id: key },
         query: pause
           ? { entity_status: "PAUSED" }
           : budget
-            ? { daily_budget_amount_local_micro: String(micro) }
+            ? { daily_budget_amount_local_micro: micro }
             : { name: label },
       };
     }

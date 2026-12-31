@@ -1,4 +1,4 @@
-import { callX } from "./x-mcp.ts";
+import { callX, warnFallback } from "./x-mcp.ts";
 import { z } from "zod";
 import { setting, missing } from "./context.ts";
 export const platform = z.enum([
@@ -129,8 +129,10 @@ export type RequestPlan = {
   query?: Row;
   form?: FormData;
   headers?: Record<string, string>;
-  // Call this tool on X's MCP server with `query` as its arguments, not REST.
+  // X only: call this tool on X's MCP server, with `query` and `args` as its
+  // arguments. `path` is the REST version, used if reading that way fails.
   tool?: string;
+  args?: Row;
   // A second request that needs the first one's reply, such as its new ID.
   then?: (first: Row) => RequestPlan;
 };
@@ -244,7 +246,14 @@ async function xTool(auth: string, tool: string, args: Row): Promise<Row> {
 }
 export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
   const auth = await token(p);
-  if (plan.tool) return xTool(auth, plan.tool, plan.query ?? {});
+  if (plan.tool)
+    try {
+      return await xTool(auth, plan.tool, { ...plan.query, ...plan.args });
+    } catch (e) {
+      // Never send a change twice.
+      if (!plan.path) throw e;
+      warnFallback(auth, plan.tool, (e as Error).message);
+    }
   const headers: Record<string, string> =
     p === "tiktok"
       ? { "Access-Token": auth }
@@ -386,8 +395,8 @@ export function readPlan(
         return {
           path: "",
           tool: "list_line_items",
+          args: { account_id: a },
           query: {
-            account_id: a,
             ...(campaign ? { campaign_ids: id.parse(campaign) } : {}),
             count: 200,
             ...(cursor ? { cursor } : {}),
@@ -396,11 +405,13 @@ export function readPlan(
         };
       return {
         path: "/accounts/" + a + "/campaigns",
+        tool: "list_campaigns",
+        args: { account_id: a },
         query: {
           count: 200,
-          cursor,
+          ...(cursor ? { cursor } : {}),
           // Drafts, which Harkall creates, are left out by default.
-          with_draft: "true",
+          with_draft: true,
         },
       };
     case "google":
@@ -502,10 +513,10 @@ async function xReportRows(d: Dates): Promise<Row[]> {
   // that does this for ad-group budgets, so an empty reply isn't a zero.
   const missing = new Set<string>();
   let calls = 0;
-  const get = async (path: string, query: RequestPlan["query"]) => {
+  const get = async (tool: string, path: string, query: Row) => {
     if (++calls > 100)
       throw Error("Exceeded 100 pages. Refusing partial totals");
-    const r = await request("x", { path, query });
+    const r = await request("x", { path, tool, args: { account_id: a }, query });
     if (!Array.isArray(r.data)) throw Error("x unexpected response");
     return r.data as Row[];
   };
@@ -513,11 +524,15 @@ async function xReportRows(d: Dates): Promise<Row[]> {
   // for each window, so a gap in one week can't hide behind another.
   for (const w of xWindows(d)) {
     const byPlacement = new Map<string, Set<string>>();
-    for (const item of await get("/stats/accounts/" + a + "/active_entities", {
-      entity: "CAMPAIGN",
-      start_time: w.start,
-      end_time: w.end,
-    })) {
+    for (const item of await get(
+      "get_active_entities",
+      "/stats/accounts/" + a + "/active_entities",
+      {
+        entity: "CAMPAIGN",
+        start_time: w.start + "T00:00:00Z",
+        end_time: w.end + "T00:00:00Z",
+      },
+    )) {
       const cid = item?.entity_id;
       if (typeof cid !== "string" || !cid) continue;
       const placements: string[] =
@@ -533,11 +548,11 @@ async function xReportRows(d: Dates): Promise<Row[]> {
       const ids = [...idsSet];
       for (let i = 0; i < ids.length; i += 20) {
         const batch = ids.slice(i, i + 20);
-        const data = await get("/stats/accounts/" + a, {
+        const data = await get("get_account_stats", "/stats/accounts/" + a, {
           entity: "CAMPAIGN",
           entity_ids: batch.join(","),
-          start_time: w.start,
-          end_time: w.end,
+          start_time: w.start + "T00:00:00Z",
+          end_time: w.end + "T00:00:00Z",
           granularity: "TOTAL",
           metric_groups: "ENGAGEMENT,BILLING",
           placement,

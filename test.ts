@@ -31,9 +31,12 @@ Object.assign(process.env, {
 const d = { start: "2026-01-01", end: "2026-01-02" };
 // Stands in for X's MCP server. `tool` answers tools/call.
 type XToolCall = { name: string; arguments: Record<string, any> };
-async function xMcp(init: RequestInit, tool: (c: XToolCall) => object) {
+async function xMcp(
+  init: RequestInit,
+  tool: (c: XToolCall) => object | Promise<object>,
+) {
   const headers = new Headers(init.headers);
-  assert.equal(headers.get("authorization"), "Bearer test-only");
+  assert.match(headers.get("authorization") ?? "", /^Bearer ./);
   assert.equal(init.redirect, "error");
   const m = JSON.parse(String(init.body));
   if (m.id === undefined) return new Response(null, { status: 202 });
@@ -57,13 +60,37 @@ async function xMcp(init: RequestInit, tool: (c: XToolCall) => object) {
               },
             ],
           }
-        : tool(m.params);
+        : await tool(m.params);
   return Response.json({ jsonrpc: "2.0", id: m.id, result });
 }
 const xText = (x: unknown, isError = false) => ({
   content: [{ type: "text", text: typeof x === "string" ? x : JSON.stringify(x) }],
   isError,
 });
+// Answers X's read tools with a REST-shaped handler, so tests can check what
+// was asked for as a URL.
+const xReads: Record<string, string> = {
+  list_ads_accounts: "/accounts",
+  list_funding_instruments: "/accounts/ID/funding_instruments",
+  list_campaigns: "/accounts/ID/campaigns",
+  list_line_items: "/accounts/ID/line_items",
+  get_active_entities: "/stats/accounts/ID/active_entities",
+  get_account_stats: "/stats/accounts/ID",
+};
+const viaMcp =
+  (handler: (u: URL, init: RequestInit) => Promise<Response>) =>
+  async (u: URL, init: RequestInit) => {
+    if (!String(u).endsWith("/mcp")) return handler(u, init);
+    return xMcp(init, async (c) => {
+      const { account_id, ...query } = c.arguments;
+      const path = xReads[c.name]?.replace("ID", account_id);
+      if (!path) return xText("Unknown tool " + c.name, true);
+      const url = new URL("https://ads-api.x.com/12" + path);
+      for (const [k, v] of Object.entries(query)) url.searchParams.set(k, String(v));
+      const r = await handler(url, init);
+      return xText(await r.json(), !r.ok);
+    });
+  };
 const traffic = { impressions: "20", clicks: "3" };
 const data = {
   google: {
@@ -107,8 +134,8 @@ for (const p of platform.options) {
     else {
       const plan = draft();
       assert.match(
-        JSON.stringify(plan.body ?? plan.query),
-        p === "x" ? /DRAFT/ : /PAUSED|DISABLE/,
+        p === "x" ? plan.tool! : JSON.stringify(plan.body ?? plan.query),
+        p === "x" ? /^create_campaign$/ : /PAUSED|DISABLE/,
       );
     }
     assert.match(
@@ -130,7 +157,7 @@ for (const p of platform.options) {
     assert.equal(normalize(p, data[p]).spend, 2.5);
   });
   test(p + " mock performance", async (t) => {
-    t.mock.method(globalThis, "fetch", async (url: URL) =>
+    t.mock.method(globalThis, "fetch", viaMcp(async (url: URL) =>
       Response.json(
         p === "x" && String(url).includes("/active_entities")
           ? { data: [{ entity_id: "1", placements: ["ALL_ON_TWITTER"] }] }
@@ -142,8 +169,7 @@ for (const p of platform.options) {
               linkedin: { elements: [data.linkedin] },
               x: { data: [data.x] },
             }[p],
-      ),
-    );
+      )));
     const a = await report(p, d);
     assert.equal(a.ctrPercent, 15);
     assert.equal(a.campaigns[0].id, "1");
@@ -192,9 +218,10 @@ test("provider budget units", () => {
     { ...opts, platform: "x", id: "8wku2" },
     { budget: { dailyMicros: 5000000 } },
   );
-  assert.equal(xPlan.method, "PUT");
-  assert.equal(xPlan.path, "/accounts/123/campaigns/8wku2");
-  assert.equal(xPlan.query?.daily_budget_amount_local_micro, "23450000");
+  assert.equal(xPlan.tool, "update_campaign");
+  assert.equal(xPlan.path, "");
+  assert.deepEqual(xPlan.args, { account_id: "123", campaign_id: "8wku2" });
+  assert.equal(xPlan.query?.daily_budget_amount_local_micro, 23450000);
 });
 test("LinkedIn Rest.li URLs, pages and empty update replies", async (t) => {
   const urls: string[] = [];
@@ -257,20 +284,18 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
         next_cursor: null,
       },
     ];
-    t.mock.method(globalThis, "fetch", async (u: URL, init: RequestInit) => {
+    t.mock.method(globalThis, "fetch", viaMcp(async (u: URL, init: RequestInit) => {
       urls.push(String(u));
-      if (String(u).endsWith("/mcp"))
-        return xMcp(init, (c) => {
-          assert.equal(c.name, "list_line_items");
-          assert.equal(c.arguments.campaign_ids, "8wku2");
-          assert.equal(c.arguments.with_draft, true);
-          return xText({
-            data: [{ id: "itttx", campaign_id: "8wku2", entity_status: "PAUSED" }],
-            next_cursor: null,
-          });
+      if (String(u).includes("/line_items")) {
+        assert.equal(u.searchParams.get("campaign_ids"), "8wku2");
+        assert.equal(u.searchParams.get("with_draft"), "true");
+        return Response.json({
+          data: [{ id: "itttx", campaign_id: "8wku2", entity_status: "PAUSED" }],
+          next_cursor: null,
         });
+      }
       return Response.json(pages.shift());
-    });
+    }));
     const { campaigns } = await import("./api.ts");
     const list = await campaigns("x");
     assert.deepEqual(list.map((c) => c.id), ["8wku2", "hwtbm"]);
@@ -289,7 +314,7 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
 
     // 10-day report splits into two <=7-day windows and sums null-safe metrics.
     const statUrls: string[] = [];
-    t.mock.method(globalThis, "fetch", async (u: URL) => {
+    t.mock.method(globalThis, "fetch", viaMcp(async (u: URL) => {
       const s = String(u);
       statUrls.push(s);
       if (s.includes("/active_entities"))
@@ -315,7 +340,7 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
           },
         ],
       });
-    });
+    }));
     const perf = await report("x", { start: "2026-12-01", end: "2026-12-10" });
     assert.equal(statUrls.length, 6); // 2 windows * (1 active_entities + 2 placements)
     assert.ok(statUrls.some((s) => s.includes("start_time=2026-12-01") && s.includes("end_time=2026-12-08")));
@@ -381,7 +406,7 @@ test("X reports flag missing figures instead of showing zero", async (t) => {
   const empty = { impressions: null, clicks: [null], billed_charge_local_micro: null };
   // b is active in both weeks; `second` is what X returns for its second one.
   const run = (second: object | undefined, bActive = true) => {
-    t.mock.method(globalThis, "fetch", async (u: URL) => {
+    t.mock.method(globalThis, "fetch", viaMcp(async (u: URL) => {
       const late = String(u).includes("start_time=2026-12-08");
       const b = !late || bActive;
       if (String(u).includes("/active_entities"))
@@ -398,7 +423,7 @@ test("X reports flag missing figures instead of showing zero", async (t) => {
           ...(b && m ? [{ id: "b", id_data: [{ metrics: m }] }] : []),
         ],
       });
-    });
+    }));
     return report("x", { start: "2026-12-01", end: "2026-12-10" });
   };
   // Nulls, or no row at all, in just one week.
@@ -416,18 +441,36 @@ test("X reports flag missing figures instead of showing zero", async (t) => {
   assert.ok(!("warning" in zero));
   assert.equal((await run(undefined, false)).spend, 3);
 });
+test("X reads fall back to REST, changes don't", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const rest: string[] = [];
+  t.mock.method(globalThis, "fetch", async (u: URL, init: RequestInit) => {
+    if (String(u).endsWith("/mcp"))
+      return xMcp(init, () => xText("No such field for test-only", true));
+    rest.push(u.pathname);
+    return Response.json({ data: [{ id: "c1", name: "A", entity_status: "ACTIVE" }] });
+  });
+  const { campaigns } = await import("./api.ts");
+  assert.equal((await campaigns("x"))[0].id, "c1");
+  assert.deepEqual(rest, ["/12/accounts/123/campaigns"]);
+  assert.match(String(warn.mock.calls[0].arguments[0]), /list_campaigns fell back.*\[hidden\]/);
+  await assert.rejects(
+    request("x", build({ platform: "x", action: "rename", id: "c1", name: "B" })),
+    /update_campaign failed.*No such field/,
+  );
+  assert.equal(rest.length, 1);
+});
 test("X campaigns are created as drafts with an ad group", async (t) => {
   const create = { platform: "x", action: "create", name: "Test", daily: 5 } as const;
   assert.deepEqual(build(create).query, {
+    account_id: "123",
     funding_instrument_id: "lygyi",
     name: "Test",
-    entity_status: "DRAFT",
-    budget_optimization: "LINE_ITEM",
   });
   assert.throws(() => build({ ...create, daily: undefined }), /budget required/);
   assert.throws(() => build({ ...create, daily: 101 }), /MAX_DAILY_USD/);
 
-  // Creates the campaign over REST, then its ad group over X's MCP server.
+  // Creates the campaign, then its ad group.
   const groups: Record<string, any>[] = [];
   let existing: object[] = [];
   let reply: (c: XToolCall) => object = () => xText({ data: { id: "li1" } });
@@ -436,16 +479,19 @@ test("X campaigns are created as drafts with an ad group", async (t) => {
     if (String(u).endsWith("/mcp"))
       return xMcp(init, (c) => {
         if (c.name === "list_line_items") return xText({ data: existing });
+        if (c.name === "list_campaigns")
+          return xText({
+            data: [{ id: "py1xj", name: "Test", entity_status: "DRAFT", currency: "USD" }],
+          });
+        if (c.name === "create_campaign") {
+          posts++;
+          return xText({ data: { id: "py1xj" } });
+        }
         assert.equal(c.name, "create_line_item");
         groups.push(c.arguments);
         return reply(c);
       });
-    if (init.method === "GET")
-      return Response.json({
-        data: [{ id: "py1xj", name: "Test", entity_status: "DRAFT", currency: "USD" }],
-      });
-    posts++;
-    return Response.json({ data: { id: "py1xj" } });
+    throw Error("Changes must not use REST");
   });
   const store = memoryStore();
   const run = async (input: object, summary: RegExp) => {
@@ -502,7 +548,7 @@ test("X OAuth 2.0 PKCE, funding instruments and rotating refresh", async (t) => 
   assert.equal(auth.searchParams.get("scope"), "ads.read ads.write offline.access");
   assert.ok(auth.searchParams.get("code_challenge"));
 
-  t.mock.method(globalThis, "fetch", async (u: URL | string, init?: RequestInit) => {
+  t.mock.method(globalThis, "fetch", viaMcp(async (u: URL | string, init?: RequestInit) => {
     const s = String(u);
     if (s === "https://api.x.com/2/oauth2/token") {
       const h = init?.headers as Record<string, string>;
@@ -523,7 +569,7 @@ test("X OAuth 2.0 PKCE, funding instruments and rotating refresh", async (t) => 
         expires_in: 7200,
       });
     }
-    if (s.endsWith("/12/accounts?count=200"))
+    if (s.endsWith("/12/accounts"))
       return Response.json({
         data: [
           { id: "18ce54d4x5t", name: "Main", deleted: false },
@@ -537,7 +583,7 @@ test("X OAuth 2.0 PKCE, funding instruments and rotating refresh", async (t) => 
         ],
       });
     throw Error("Unexpected URL: " + s);
-  });
+  }));
 
   const ex = await providers.x.exchange(
     ops,

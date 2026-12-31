@@ -5,10 +5,16 @@ import {
   ListToolsResultSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 // X's self-serve Ads plan is "MCP access only": its REST API answers 403 for
-// ad groups (line items), but X's own MCP server takes the same token.
+// ad groups (line items) and may for the rest, but X's own MCP server takes
+// the same token. Reads that fail here fall back to REST where that works.
 const url = "https://ads-api.x.com/mcp";
 const wait = { timeout: 45000 };
 export type XReply = { ok: boolean; reply?: unknown; text: string };
+export function warnFallback(token: string, tool: string, text: string) {
+  console.warn(
+    "x " + tool + " fell back to REST: " + text.replaceAll(token, "[hidden]").slice(0, 900),
+  );
+}
 export async function callX(
   token: string,
   name: string,
