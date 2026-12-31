@@ -327,16 +327,20 @@ export const gsearch = (query: string, pageToken?: string): RequestPlan => ({
   method: "POST",
   body: { query, pageToken },
 });
+// "ads" and "countries" (spend by campaign and country) are Reddit only.
+type Kind = "campaigns" | "groups" | "report" | "ads" | "countries";
 export function readPlan(
   p: Platform,
-  kind: "campaigns" | "groups" | "report",
+  kind: Kind,
   cursor?: string,
   d?: Dates,
   campaign?: string,
 ): RequestPlan {
   const a = account(p),
     groups = kind === "groups",
-    report = kind === "report";
+    report = kind === "report" || kind === "countries";
+  if (p !== "reddit" && (kind === "ads" || kind === "countries"))
+    throw Error("Only available for Reddit");
   if (report && !d) throw Error("Dates required");
   if (d) checkDates(d);
   switch (p) {
@@ -479,7 +483,13 @@ export function readPlan(
           "/ad_accounts/" +
           a +
           "/" +
-          (report ? "reports" : groups ? "ad_groups" : "campaigns"),
+          (report
+            ? "reports"
+            : groups
+              ? "ad_groups"
+              : kind === "ads"
+                ? "ads"
+                : "campaigns"),
         query: { page_size: 100, after: cursor },
         ...(report
           ? {
@@ -491,7 +501,10 @@ export function readPlan(
                     new Date(Date.parse(d!.end) + 86400000)
                       .toISOString()
                       .split(".")[0] + "Z",
-                  breakdowns: ["CAMPAIGN_ID"],
+                  breakdowns:
+                    kind === "countries"
+                      ? ["CAMPAIGN_ID", "COUNTRY"]
+                      : ["CAMPAIGN_ID"],
                   fields: ["IMPRESSIONS", "CLICKS", "SPEND"],
                 },
               },
@@ -587,7 +600,7 @@ async function xReportRows(d: Dates): Promise<Row[]> {
 }
 export async function rows(
   p: Platform,
-  kind: "campaigns" | "groups" | "report",
+  kind: Kind,
   d?: Dates,
   campaign?: string,
 ) {
@@ -608,7 +621,7 @@ export async function rows(
         ? (r.results ?? [])
         : p === "tiktok"
           ? r.data?.list
-          : p === "reddit" && kind === "report"
+          : p === "reddit" && (kind === "report" || kind === "countries")
             ? r.data?.metrics
             : r.data;
     if (!Array.isArray(list)) throw Error(p + " unexpected response");

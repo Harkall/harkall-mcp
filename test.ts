@@ -11,6 +11,7 @@ import {
   report,
   request,
 } from "./api.ts";
+import { auditReddit, checkReddit, lastFired } from "./audit-reddit.ts";
 import { build, change } from "./changes.ts";
 import { propose, review, apply, memoryStore } from "./approval.ts";
 const store = memoryStore();
@@ -702,6 +703,94 @@ test("Reddit diagnosis and changed state", async (t) => {
     /missing/,
   );
 });
+test("Reddit audit reads the setup and flags what's missing", async (t) => {
+  const own = { campaign_id: "1", configured_status: "ACTIVE" };
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    const path = url.pathname.replace("/api/v3", "");
+    calls.push(init.method + " " + path);
+    const list = (data: object[]) => Response.json({ data });
+    if (path.endsWith("/campaigns"))
+      return list([{ id: "1", name: "C", conversion_pixel_id: "a2_p" }]);
+    if (path.endsWith("/ad_groups"))
+      return list([
+        { ...own, id: "g1", name: "G", end_time: "2020-01-01T00:00:00Z", targeting: { communities: ["LongDistance"], geolocations: [], keywords: [], expand_targeting: false, locations: ["FEED", "COMMENTS_PAGE"] } },
+        { ...own, id: "g2", configured_status: "ARCHIVED", targeting: {} },
+        { ...own, campaign_id: "2", id: "g3", targeting: {} },
+      ]);
+    if (path.endsWith("/ads"))
+      return list([
+        { ...own, id: "a1", ad_group_id: "g1", post_id: "t3_x" },
+        { ...own, campaign_id: "2", id: "a2", ad_group_id: "g3", post_id: "t3_y" },
+      ]);
+    if (path.endsWith("/reports")) {
+      assert.deepEqual(JSON.parse(String(init.body)).data.breakdowns, ["CAMPAIGN_ID", "COUNTRY"]);
+      return Response.json({
+        data: { metrics: [
+          { campaign_id: "1", country: "BD", spend: 2_500_000, clicks: 3 },
+          { campaign_id: "1", country: "US", spend: 0, clicks: 0 },
+          { campaign_id: "2", country: "FR", spend: 9_000_000, clicks: 1 },
+        ] },
+      });
+    }
+    if (path === "/pixels/a2_p/last_fired_at")
+      return Response.json({ data: { page_visit: null, purchase: null } });
+    assert.equal(path, "/posts/t3_x");
+    return Response.json({ data: { headline: "Hi", type: "IMAGE", content: [{ call_to_action: "Learn More" }] } });
+  });
+  const r = await auditReddit("1");
+  const by = Object.fromEntries(r.findings.map((f) => [f.check, f]));
+  assert.equal(by.pixel.status, "problem");
+  assert.match(by.pixel.found, /no record of any event/);
+  assert.match(by.locations.found, /worldwide.* 1 country, most in BD \(2\.50\)/);
+  assert.match(by.ad_groups.found, /one ad group/);
+  assert.match(by.communities.found, /1 community/);
+  assert.equal(by.keywords.status, "idea");
+  assert.equal(by.interests.status, "idea");
+  assert.equal(by.schedule.status, "warning");
+  assert.equal(by.ad_variety.status, "warning");
+  assert.equal(r.ads.length, 1);
+  assert.equal(r.findings[0].status, "problem");
+  // Reads only: the one POST is the report.
+  assert.ok(calls.every((c) => c.startsWith("GET ") || c.endsWith("/reports")));
+  await assert.rejects(auditReddit("9"), /missing/);
+});
+test("Reddit audit passes a good setup, and says what it couldn't read", () => {
+  const now = Date.parse("2026-12-31T00:00:00Z"),
+    created = "2026-12-20T00:00:00Z";
+  const group = (id: string, targeting: object) => ({
+    id,
+    targeting: { geolocations: ["US"], expand_targeting: true, locations: ["FEED", "COMMENTS_PAGE"], ...targeting },
+  });
+  const good = {
+    campaign: { conversion_pixel_id: "a2_p" },
+    groups: [
+      group("g1", { communities: Array(15).fill("x") }),
+      group("g2", { keywords: ["ldr"] }),
+      group("g3", { interests: ["dating"] }),
+    ],
+    ads: [
+      { id: "1", adGroup: "g1", headline: "One", type: "IMAGE", created },
+      { id: "2", adGroup: "g2", headline: "Two", type: "VIDEO", created },
+    ],
+    pixelFired: now - 3600000,
+    now,
+  };
+  assert.deepEqual(checkReddit(good).filter((f) => f.status !== "ok"), []);
+  const status = (s: object, check: string) =>
+    checkReddit({ ...good, ...s }).find((f) => f.check === check)?.status;
+  assert.equal(status({ pixelFired: undefined }, "pixel"), "unknown");
+  assert.equal(status({ pixelFired: now - 9 * 86400000 }, "pixel"), "warning");
+  assert.equal(status({ campaign: {} }, "pixel"), "problem");
+  assert.equal(status({ groups: [group("g1", { keywords: ["a"], communities: Array(15).fill("x") })] }, "ad_groups"), "warning");
+  const ads = Array.from({ length: 4 }, (_, i) => ({ id: String(i), adGroup: "g1", headline: i % 2 ? "Same line" : " same  LINE " }));
+  assert.equal(status({ ads }, "ad_variety"), "warning");
+  assert.equal(status({ ads: [{ id: "1", adGroup: "g1", headline: "x".repeat(150) }] }, "headline_length"), "warning");
+  assert.equal(status({ ads: [{ id: "1", adGroup: "g1" }] }, "headlines_read"), "unknown");
+  assert.equal(lastFired({ page_visit: null, custom_events: {} }), null);
+  assert.equal(lastFired({ page_visit: created, lead: null }), Date.parse(created));
+  assert.equal(lastFired({ page_visit: { odd: 1 } }), undefined);
+});
 test("paginates and never follows foreign links", async (t) => {
   let page = 0;
   t.mock.method(globalThis, "fetch", async () =>
@@ -735,7 +824,7 @@ test("real stdio client discovery and previews", async () => {
     }),
   );
   try {
-    assert.equal((await client.listTools()).tools.length, 11);
+    assert.equal((await client.listTools()).tools.length, 12);
     const r = await client.callTool({
       name: "create_campaign",
       arguments: { platform: "reddit", name: "Smoke" },
@@ -829,10 +918,10 @@ import { withSettings, setting } from "./context.ts";
 import { account } from "./api.ts";
 test("stored tokens only decrypt for the row they were sealed for", async () => {
   const key = Buffer.alloc(32, 7).toString("base64");
-  const sealed = await seal(key, { refresh: "r1" }, "alice:google");
-  assert.ok(!sealed.includes("r1"));
+  const sealed = await seal(key, { refresh: "refresh-token-1" }, "alice:google");
+  assert.ok(!sealed.includes("refresh-token-1"));
   assert.deepEqual(await unseal(key, sealed, "alice:google"), {
-    refresh: "r1",
+    refresh: "refresh-token-1",
   });
   await assert.rejects(unseal(key, sealed, "bob:google"));
   await assert.rejects(
