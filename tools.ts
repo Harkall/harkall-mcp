@@ -119,6 +119,13 @@ export function registerTools(
     (x) => propose(store, { ...x, action: "pause" }),
   );
   tool(
+    "enable_campaign",
+    "Turn a paused campaign back on. It can start spending right away. Refused if its daily budget is unknown or over the user's limit, and for X drafts." +
+      note,
+    { platform, id },
+    (x) => propose(store, { ...x, action: "enable" }),
+  );
+  tool(
     "update_budget",
     "Set an existing campaign daily budget in USD. May change live spend. On an X draft with no ad group, adds one with this budget." +
       note,
