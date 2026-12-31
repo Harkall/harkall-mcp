@@ -52,7 +52,9 @@ export function describe(preview: Preview) {
           x.name +
           '" in ' +
           where +
-          ", without a budget. It won't spend until you add an ad group with a budget and launch it in X Ads Manager."
+          ", with an ad group for website clicks and a budget of " +
+          usd(x.daily ?? 0) +
+          ". It won't spend until you add an audience and an ad and launch it in X Ads Manager."
         );
       return (
         'Create a new paused campaign "' +
@@ -160,9 +162,20 @@ export async function apply(
   // Remove before sending so a second call can never resend it.
   if (!(await store.delete(changeId)))
     throw Error("This change was already applied.");
-  return {
-    applied: true,
-    summary: fresh.summary,
-    result: await request(fresh.preview.change.platform, fresh.plan),
-  };
+  const p = fresh.preview.change.platform,
+    { then, ...first } = fresh.plan,
+    result = await request(p, first);
+  const done = { applied: true, summary: fresh.summary, result };
+  if (!then) return done;
+  // The first step is live by now, so a failure here isn't a failed change.
+  try {
+    return { ...done, adGroup: await request(p, then(result)) };
+  } catch (e) {
+    return {
+      ...done,
+      warning:
+        "Only partly done: the campaign was created, but its ad group and budget were not. Don't create it again. Reason: " +
+        (e as Error).message,
+    };
+  }
 }

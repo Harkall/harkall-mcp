@@ -128,6 +128,8 @@ export type RequestPlan = {
   query?: Row;
   form?: FormData;
   headers?: Record<string, string>;
+  // A second request that needs the first one's reply, such as its new ID.
+  then?: (first: Row) => RequestPlan;
 };
 async function token(p: Platform) {
   const prefix = p.toUpperCase();

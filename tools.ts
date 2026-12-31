@@ -101,7 +101,7 @@ export function registerTools(
     " Preview only: nothing changes yet. Tell the user the summary in plain words and ask if they want to go ahead. If they agree, call apply_change with the changeId. The changeId is internal: don't show it to the user.";
   tool(
     "create_campaign",
-    "Paused nonpolitical standard Search or traffic campaign shell. Daily USD required except Reddit and X where it must be omitted. X creates a draft without a budget. Not for LinkedIn: create those in Campaign Manager." +
+    "Paused nonpolitical standard Search or traffic campaign shell. Daily USD required except Reddit where it must be omitted. X creates a draft with an ad group that holds the budget. Not for LinkedIn: create those in Campaign Manager." +
       note,
     { platform, name, daily: daily.optional() },
     (x) => propose(store, { ...x, action: "create" }),

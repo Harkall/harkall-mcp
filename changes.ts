@@ -137,12 +137,7 @@ export function build(x: Change, c?: Row): RequestPlan {
     throw Error(
       "Omit daily for Reddit. Set the budget on the ad group in Ads Manager.",
     );
-  if (create && p === "x" && amount !== undefined)
-    throw Error(
-      "Omit daily for X. The campaign is created as a draft. Set the budget on its ad group in X Ads Manager.",
-    );
-  if (create && p !== "reddit" && p !== "x" && !amount)
-    throw Error("Daily budget required");
+  if (create && p !== "reddit" && !amount) throw Error("Daily budget required");
   if (amount !== undefined) {
     if (
       currency(p) !== "USD" ||
@@ -324,11 +319,28 @@ export function build(x: Change, c?: Row): RequestPlan {
           query: {
             funding_instrument_id: id.parse(funding),
             name: label,
-            // X takes budgets on the ad group, not here. A draft doesn't need
-            // one yet.
+            // X takes budgets on the ad group (line item), not here.
             entity_status: "DRAFT",
             budget_optimization: "LINE_ITEM",
           },
+          then: (first) => ({
+            method: "POST",
+            path: "/accounts/" + a + "/line_items",
+            query: {
+              campaign_id: id.parse(first.data?.id),
+              name: label,
+              objective: "WEBSITE_CLICKS",
+              product_type: "PROMOTED_TWEETS",
+              placements: "ALL_ON_TWITTER",
+              bid_strategy: "AUTO",
+              daily_budget_amount_local_micro: String(micro),
+              // X wants a start time even for a draft: tomorrow, in UTC.
+              start_time: new Date(Date.now() + 86400000)
+                .toISOString()
+                .slice(0, 10),
+              entity_status: "DRAFT",
+            },
+          }),
         };
       }
       if (pause && c?.status === "DRAFT")

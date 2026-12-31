@@ -66,7 +66,7 @@ for (const p of platform.options) {
         platform: p,
         action: "create",
         name: "Test",
-        ...(p === "reddit" || p === "x" ? {} : { daily: 45 }),
+        ...(p === "reddit" ? {} : { daily: 45 }),
       });
     if (p === "linkedin") assert.throws(draft, /Campaign Manager/);
     else {
@@ -324,7 +324,7 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
     // Create without funding instrument and upload_creative give clear errors.
     delete process.env.X_FUNDING_INSTRUMENT;
     assert.throws(
-      () => build({ platform: "x", action: "create", name: "Test" }),
+      () => build({ platform: "x", action: "create", name: "Test", daily: 10 }),
       /funding instrument/i,
     );
     assert.throws(
@@ -376,19 +376,50 @@ test("X reports flag missing figures instead of showing zero", async (t) => {
   assert.ok(!("warning" in zero));
   assert.equal((await run(undefined, false)).spend, 3);
 });
-test("X campaigns are created as drafts without a budget", async () => {
-  const create = { platform: "x", action: "create", name: "Test" } as const;
+test("X campaigns are created as drafts with an ad group", async (t) => {
+  const create = { platform: "x", action: "create", name: "Test", daily: 5 } as const;
   assert.deepEqual(build(create).query, {
     funding_instrument_id: "lygyi",
     name: "Test",
     entity_status: "DRAFT",
     budget_optimization: "LINE_ITEM",
   });
-  assert.throws(() => build({ ...create, daily: 5 }), /Omit daily for X/);
-  assert.match(
-    (await propose(memoryStore(), create)).summary,
-    /^Create a draft campaign "Test" in X \(Twitter\) account 123, without a budget\./,
-  );
+  assert.throws(() => build({ ...create, daily: undefined }), /budget required/);
+  assert.throws(() => build({ ...create, daily: 101 }), /MAX_DAILY_USD/);
+
+  const calls: URL[] = [];
+  let groupFails = false;
+  t.mock.method(globalThis, "fetch", async (u: URL, init: RequestInit) => {
+    assert.equal(init.method, "POST");
+    calls.push(u);
+    if (u.pathname.endsWith("/campaigns"))
+      return Response.json({ data: { id: "py1xj" } });
+    return groupFails
+      ? Response.json({ errors: [{ code: "INVALID", message: "No" }] }, { status: 400 })
+      : Response.json({ data: { id: "li1" } });
+  });
+  const store = memoryStore();
+  const run = async () => {
+    const { changeId, summary } = await propose(store, create);
+    assert.match(
+      summary,
+      /^Create a draft campaign "Test" in X \(Twitter\) account 123, with an ad group for website clicks and a budget of \$5\.00 a day\./,
+    );
+    return apply(store, changeId, async () => true);
+  };
+  assert.ok("adGroup" in (await run()));
+  assert.deepEqual(calls.map((u) => u.pathname.split("/").pop()), ["campaigns", "line_items"]);
+  const group = calls[1].searchParams;
+  assert.equal(group.get("campaign_id"), "py1xj");
+  assert.equal(group.get("daily_budget_amount_local_micro"), "5000000");
+  assert.equal(group.get("entity_status"), "DRAFT");
+  assert.ok(Date.parse(group.get("start_time")!) > Date.now());
+
+  // The campaign exists even if its ad group is refused, so say so.
+  groupFails = true;
+  const partial = await run();
+  assert.equal(partial.applied, true);
+  assert.match("warning" in partial ? partial.warning : "", /Don't create it again.*"No"/);
   assert.throws(
     () => build({ platform: "x", action: "pause", id: "1" }, { status: "DRAFT" }),
     /isn't running/,
