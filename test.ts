@@ -458,7 +458,7 @@ test("X campaigns are created as drafts with an ad group", async (t) => {
   assert.ok("adGroup" in (await run(create, draft)));
   assert.equal(groups[0].campaign_id, "py1xj");
   assert.equal(groups[0].daily_budget_amount_local_micro, 5000000);
-  assert.equal(groups[0].entity_status, "DRAFT");
+  assert.ok(!("entity_status" in groups[0]));
   assert.ok(Date.parse(groups[0].start_time) > Date.now());
 
   // The campaign exists even if its ad group is refused, so say so.

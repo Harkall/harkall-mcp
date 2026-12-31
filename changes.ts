@@ -324,7 +324,7 @@ export function build(x: Change, c?: Row): RequestPlan {
           start_time:
             new Date(Date.now() + 86400000).toISOString().slice(0, 10) +
             "T00:00:00Z",
-          entity_status: "DRAFT",
+          // No status: this tool only makes drafts, and refuses the field.
         },
       });
       if (create) {
