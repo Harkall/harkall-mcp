@@ -29,6 +29,41 @@ Object.assign(process.env, {
   X_FUNDING_INSTRUMENT: "lygyi",
 });
 const d = { start: "2026-01-01", end: "2026-01-02" };
+// Stands in for X's MCP server. `tool` answers tools/call.
+type XToolCall = { name: string; arguments: Record<string, any> };
+async function xMcp(init: RequestInit, tool: (c: XToolCall) => object) {
+  const headers = new Headers(init.headers);
+  assert.equal(headers.get("authorization"), "Bearer test-only");
+  assert.equal(init.redirect, "error");
+  const m = JSON.parse(String(init.body));
+  if (m.id === undefined) return new Response(null, { status: 202 });
+  const result =
+    m.method === "initialize"
+      ? {
+          protocolVersion: m.params.protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: "x", version: "1" },
+        }
+      : m.method === "tools/list"
+        ? {
+            tools: [
+              {
+                name: "create_line_item",
+                inputSchema: {
+                  type: "object",
+                  properties: { account_id: {}, budget: {} },
+                  required: ["account_id"],
+                },
+              },
+            ],
+          }
+        : tool(m.params);
+  return Response.json({ jsonrpc: "2.0", id: m.id, result });
+}
+const xText = (x: unknown, isError = false) => ({
+  content: [{ type: "text", text: typeof x === "string" ? x : JSON.stringify(x) }],
+  isError,
+});
 const traffic = { impressions: "20", clicks: "3" };
 const data = {
   google: {
@@ -222,12 +257,17 @@ test("X Ads pagination, line items, chunked stats and error redaction", async (t
         next_cursor: null,
       },
     ];
-    t.mock.method(globalThis, "fetch", async (u: URL) => {
+    t.mock.method(globalThis, "fetch", async (u: URL, init: RequestInit) => {
       urls.push(String(u));
-      if (String(u).includes("/line_items"))
-        return Response.json({
-          data: [{ id: "itttx", campaign_id: "8wku2", entity_status: "PAUSED" }],
-          next_cursor: null,
+      if (String(u).endsWith("/mcp"))
+        return xMcp(init, (c) => {
+          assert.equal(c.name, "list_line_items");
+          assert.equal(c.arguments.campaign_ids, "8wku2");
+          assert.equal(c.arguments.with_draft, true);
+          return xText({
+            data: [{ id: "itttx", campaign_id: "8wku2", entity_status: "PAUSED" }],
+            next_cursor: null,
+          });
         });
       return Response.json(pages.shift());
     });
@@ -387,39 +427,60 @@ test("X campaigns are created as drafts with an ad group", async (t) => {
   assert.throws(() => build({ ...create, daily: undefined }), /budget required/);
   assert.throws(() => build({ ...create, daily: 101 }), /MAX_DAILY_USD/);
 
-  const calls: URL[] = [];
-  let groupFails = false;
+  // Creates the campaign over REST, then its ad group over X's MCP server.
+  const groups: Record<string, any>[] = [];
+  let existing: object[] = [];
+  let reply: (c: XToolCall) => object = () => xText({ data: { id: "li1" } });
+  let posts = 0;
   t.mock.method(globalThis, "fetch", async (u: URL, init: RequestInit) => {
-    assert.equal(init.method, "POST");
-    calls.push(u);
-    if (u.pathname.endsWith("/campaigns"))
-      return Response.json({ data: { id: "py1xj" } });
-    return groupFails
-      ? Response.json({ errors: [{ code: "INVALID", message: "No" }] }, { status: 400 })
-      : Response.json({ data: { id: "li1" } });
+    if (String(u).endsWith("/mcp"))
+      return xMcp(init, (c) => {
+        if (c.name === "list_line_items") return xText({ data: existing });
+        assert.equal(c.name, "create_line_item");
+        groups.push(c.arguments);
+        return reply(c);
+      });
+    if (init.method === "GET")
+      return Response.json({
+        data: [{ id: "py1xj", name: "Test", entity_status: "DRAFT", currency: "USD" }],
+      });
+    posts++;
+    return Response.json({ data: { id: "py1xj" } });
   });
   const store = memoryStore();
-  const run = async () => {
-    const { changeId, summary } = await propose(store, create);
-    assert.match(
-      summary,
-      /^Create a draft campaign "Test" in X \(Twitter\) account 123, with an ad group for website clicks and a budget of \$5\.00 a day\./,
-    );
-    return apply(store, changeId, async () => true);
+  const run = async (input: object, summary: RegExp) => {
+    const preview = await propose(store, input);
+    assert.match(preview.summary, summary);
+    return apply(store, preview.changeId, async () => true);
   };
-  assert.ok("adGroup" in (await run()));
-  assert.deepEqual(calls.map((u) => u.pathname.split("/").pop()), ["campaigns", "line_items"]);
-  const group = calls[1].searchParams;
-  assert.equal(group.get("campaign_id"), "py1xj");
-  assert.equal(group.get("daily_budget_amount_local_micro"), "5000000");
-  assert.equal(group.get("entity_status"), "DRAFT");
-  assert.ok(Date.parse(group.get("start_time")!) > Date.now());
+  const draft =
+    /^Create a draft campaign "Test" in X \(Twitter\) account 123, with an ad group for website clicks and a budget of \$5\.00 a day\./;
+  assert.ok("adGroup" in (await run(create, draft)));
+  assert.equal(groups[0].campaign_id, "py1xj");
+  assert.equal(groups[0].daily_budget_amount_local_micro, 5000000);
+  assert.equal(groups[0].entity_status, "DRAFT");
+  assert.ok(Date.parse(groups[0].start_time) > Date.now());
 
   // The campaign exists even if its ad group is refused, so say so.
-  groupFails = true;
-  const partial = await run();
+  reply = () => xText("Unknown argument daily for test-only", true);
+  const partial = await run(create, draft);
   assert.equal(partial.applied, true);
-  assert.match("warning" in partial ? partial.warning : "", /Don't create it again.*"No"/);
+  const warning = "warning" in partial ? partial.warning : "";
+  assert.match(warning, /Don't create it again.*Unknown argument daily for \[hidden\]/);
+  assert.match(warning, /Accepted fields: account_id, budget\. Required: account_id/);
+  reply = () => xText({ errors: [{ code: "INVALID", message: "No" }] });
+  const refused = await run(create, draft);
+  assert.match("warning" in refused ? refused.warning : "", /INVALID: "No"/);
+
+  // Setting its budget then adds the missing ad group, not a new campaign.
+  reply = () => xText({ data: { id: "li2" } });
+  posts = 0;
+  const budget = { platform: "x", action: "budget", id: "py1xj", daily: 5 };
+  const fixed = await run(budget, /^Add an ad group for website clicks, .*\$5\.00 a day, to draft campaign "Test"/);
+  assert.deepEqual("result" in fixed && fixed.result, { data: { id: "li2" } });
+  assert.equal(posts, 0);
+  existing = [{ id: "li2", campaign_id: "py1xj" }];
+  await assert.rejects(propose(store, budget), /on its ad group/);
   assert.throws(
     () => build({ platform: "x", action: "pause", id: "1" }, { status: "DRAFT" }),
     /isn't running/,

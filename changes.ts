@@ -6,6 +6,7 @@ import {
   platform,
   id,
   find,
+  rows,
   type Row,
   type RequestPlan,
 } from "./api.ts";
@@ -307,6 +308,25 @@ export function build(x: Change, c?: Row): RequestPlan {
         },
       );
     case "x": {
+      const adGroup = (campaign: unknown, name: unknown): RequestPlan => ({
+        path: "",
+        tool: "create_line_item",
+        query: {
+          account_id: a,
+          campaign_id: id.parse(campaign),
+          name,
+          objective: "WEBSITE_CLICKS",
+          product_type: "PROMOTED_TWEETS",
+          placements: "ALL_ON_TWITTER",
+          bid_strategy: "AUTO",
+          daily_budget_amount_local_micro: micro,
+          // X wants a start time even for a draft: tomorrow, in UTC.
+          start_time:
+            new Date(Date.now() + 86400000).toISOString().slice(0, 10) +
+            "T00:00:00Z",
+          entity_status: "DRAFT",
+        },
+      });
       if (create) {
         const funding = setting("X_FUNDING_INSTRUMENT");
         if (!funding)
@@ -323,28 +343,12 @@ export function build(x: Change, c?: Row): RequestPlan {
             entity_status: "DRAFT",
             budget_optimization: "LINE_ITEM",
           },
-          then: (first) => ({
-            method: "POST",
-            path: "/accounts/" + a + "/line_items",
-            query: {
-              campaign_id: id.parse(first.data?.id),
-              name: label,
-              objective: "WEBSITE_CLICKS",
-              product_type: "PROMOTED_TWEETS",
-              placements: "ALL_ON_TWITTER",
-              bid_strategy: "AUTO",
-              daily_budget_amount_local_micro: String(micro),
-              // X wants a start time even for a draft: tomorrow, in UTC.
-              start_time: new Date(Date.now() + 86400000)
-                .toISOString()
-                .slice(0, 10),
-              entity_status: "DRAFT",
-            },
-          }),
+          then: (first) => adGroup(first.data?.id, label),
         };
       }
       if (pause && c?.status === "DRAFT")
         throw Error("This X campaign is a draft, so it isn't running.");
+      if (budget && c?.adGroups === 0) return adGroup(key, c.name);
       if (budget && !(Number(c?.budget?.dailyMicros) > 0))
         throw Error(
           "This X campaign has no daily budget of its own. Change the budget on its ad group in X Ads Manager.",
@@ -364,7 +368,18 @@ export function build(x: Change, c?: Row): RequestPlan {
 export async function prepare(input: unknown) {
   const x = change.parse(input),
     p = x.platform;
-  const before = "id" in x ? await find(p, x.id) : undefined;
+  const before: Row | undefined = "id" in x ? await find(p, x.id) : undefined;
+  // An X draft can be missing the ad group that holds its budget. Setting a
+  // budget then adds one.
+  if (
+    p === "x" &&
+    x.action === "budget" &&
+    before?.status === "DRAFT" &&
+    !before.budget?.dailyMicros
+  )
+    before.adGroups = (await rows(p, "groups", undefined, x.id)).filter(
+      (r) => r.campaign_id === x.id,
+    ).length;
   const { plan, summary } =
     x.action === "upload"
       ? media(x)

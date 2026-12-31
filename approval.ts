@@ -85,6 +85,16 @@ export function describe(preview: Preview) {
         ". It will stop showing ads."
       );
     case "budget":
+      if (preview.before?.adGroups === 0)
+        return (
+          "Add an ad group for website clicks, with a budget of " +
+          usd(x.daily) +
+          ", to draft " +
+          campaign(preview.before, x.id) +
+          " in " +
+          where +
+          ". It won't spend until you add an audience and an ad and launch it in X Ads Manager."
+        );
       return (
         "Change the daily budget of " +
         campaign(preview.before, x.id) +
@@ -174,7 +184,7 @@ export async function apply(
     return {
       ...done,
       warning:
-        "Only partly done: the campaign was created, but its ad group and budget were not. Don't create it again. Reason: " +
+        "Only partly done: the campaign was created, but its ad group and budget were not. Don't create it again: set its budget to add them. Reason: " +
         (e as Error).message,
     };
   }

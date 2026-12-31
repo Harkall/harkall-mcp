@@ -1,3 +1,4 @@
+import { callX } from "./x-mcp.ts";
 import { z } from "zod";
 import { setting, missing } from "./context.ts";
 export const platform = z.enum([
@@ -128,6 +129,8 @@ export type RequestPlan = {
   query?: Row;
   form?: FormData;
   headers?: Record<string, string>;
+  // Call this tool on X's MCP server with `query` as its arguments, not REST.
+  tool?: string;
   // A second request that needs the first one's reply, such as its new ID.
   then?: (first: Row) => RequestPlan;
 };
@@ -203,15 +206,16 @@ async function token(p: Platform) {
 }
 // X says what it objected to: a code, the field and a message. Show those, but
 // never the value sent or the access token, and keep it short.
+const xText = (v: unknown, token: string, max: number) =>
+  typeof v === "string"
+    ? v
+        .replaceAll(token, "[hidden]")
+        .replace(/[\x00-\x1f\x7f]+/g, " ")
+        .trim()
+        .slice(0, max)
+    : "";
 function xErrors(errors: unknown, token: string) {
-  const text = (v: unknown, max: number) =>
-    typeof v === "string"
-      ? v
-          .replaceAll(token, "[hidden]")
-          .replace(/[\x00-\x1f\x7f]+/g, " ")
-          .trim()
-          .slice(0, max)
-      : "";
+  const text = (v: unknown, max: number) => xText(v, token, max);
   return (Array.isArray(errors) ? errors : [])
     .slice(0, 3)
     .map((e: Row | null) => {
@@ -225,8 +229,22 @@ function xErrors(errors: unknown, token: string) {
     })
     .join("; ");
 }
+async function xTool(auth: string, tool: string, args: Row): Promise<Row> {
+  const { ok, reply, text } = await callX(auth, tool, args);
+  const obj = (Array.isArray(reply) ? { data: reply } : reply) as Row | undefined;
+  if (ok && obj && typeof obj === "object" && !obj.errors?.length) return obj;
+  throw Error(
+    "x " +
+      tool +
+      " failed. X said: " +
+      (xErrors(obj?.errors, auth) ||
+        JSON.stringify(xText(text, auth, 900) || "nothing")) +
+      ". Verify state before retrying writes.",
+  );
+}
 export async function request(p: Platform, plan: RequestPlan): Promise<Row> {
   const auth = await token(p);
+  if (plan.tool) return xTool(auth, plan.tool, plan.query ?? {});
   const headers: Record<string, string> =
     p === "tiktok"
       ? { "Access-Token": auth }
@@ -364,18 +382,25 @@ export function readPlan(
             placement: "ALL_ON_TWITTER",
           },
         };
+      if (groups)
+        return {
+          path: "",
+          tool: "list_line_items",
+          query: {
+            account_id: a,
+            ...(campaign ? { campaign_ids: id.parse(campaign) } : {}),
+            count: 200,
+            ...(cursor ? { cursor } : {}),
+            with_draft: true,
+          },
+        };
       return {
-        path:
-          "/accounts/" +
-          a +
-          "/" +
-          (groups ? "line_items" : "campaigns"),
+        path: "/accounts/" + a + "/campaigns",
         query: {
           count: 200,
           cursor,
           // Drafts, which Harkall creates, are left out by default.
           with_draft: "true",
-          ...(groups && campaign ? { campaign_ids: id.parse(campaign) } : {}),
         },
       };
     case "google":

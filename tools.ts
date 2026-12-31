@@ -120,7 +120,7 @@ export function registerTools(
   );
   tool(
     "update_budget",
-    "Set an existing campaign daily budget in USD. May change live spend." +
+    "Set an existing campaign daily budget in USD. May change live spend. On an X draft with no ad group, adds one with this budget." +
       note,
     { platform, id, daily },
     (x) => propose(store, { ...x, action: "budget" }),
